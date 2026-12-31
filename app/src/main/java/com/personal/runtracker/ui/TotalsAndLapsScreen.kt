@@ -24,6 +24,9 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -35,11 +38,15 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -86,6 +93,7 @@ fun TotalsAndLapsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val dateFmt = remember { SimpleDateFormat("MMM d, yyyy • HH:mm", Locale.getDefault()) }
+    var pendingDeleteRun by remember { mutableStateOf<SavedRun?>(null) }
 
     val pacedCompletedLaps = remember(uiState.completedLaps) {
         uiState.completedLaps.filter { it.paceSecondsPerKm != null }
@@ -256,11 +264,42 @@ fun TotalsAndLapsScreen(
                                 context.startActivity(Intent.createChooser(shareIntent, "Share Run GPX"))
                             }
                         },
-                        onDelete = { onDeleteRun(run.id) }
+                        onDelete = { pendingDeleteRun = run }
                     )
                 }
             }
         }
+    }
+
+    pendingDeleteRun?.let { run ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteRun = null },
+            title = { Text("Delete this run?") },
+            text = {
+                Text(
+                    "${GeoMath.formatDistanceKm(run.totalDistanceMeters)} km • " +
+                        "${GeoMath.formatDuration(run.totalDurationMs)} • " +
+                        dateFmt.format(Date(run.startedAtMs)) +
+                        "\n\nThis cannot be undone."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteRun(run.id)
+                        pendingDeleteRun = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = CrimsonRed)
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteRun = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 

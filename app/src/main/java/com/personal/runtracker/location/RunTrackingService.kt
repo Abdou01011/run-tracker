@@ -122,7 +122,21 @@ class RunTrackingService : LifecycleService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
-        when (intent?.action) {
+        if (intent?.action == null) {
+            // Sticky restart after process death: restore listening/foreground state.
+            startLocationUpdates()
+            val state = sessionManager.uiState.value
+            if (state.status == RunStatus.RECORDING || state.status == RunStatus.PAUSED) {
+                if (ensureForeground()) {
+                    if (state.status == RunStatus.RECORDING) {
+                        acquireWakeLock()
+                        startTicker()
+                    }
+                }
+            }
+            return START_STICKY
+        }
+        when (intent.action) {
             ACTION_START_PREVIEW -> {
                 startLocationUpdates()
             }

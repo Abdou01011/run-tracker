@@ -217,7 +217,11 @@ fun MapScreen(
     }
 
     val displayedPoints: List<TrackPoint> = inspectedRun?.routePoints ?: uiState.routePoints
-    val displayedStart: TrackPoint? = inspectedRun?.routePoints?.firstOrNull() ?: uiState.startPoint
+    val displayedStart: TrackPoint? = if (inspectedRun != null) {
+        inspectedRun.routePoints.firstOrNull()
+    } else {
+        uiState.startPoint
+    }
     val displayedFinish: TrackPoint? = when {
         inspectedRun != null -> inspectedRun.routePoints.lastOrNull()
         uiState.status == RunStatus.RECORDING -> null
@@ -303,9 +307,11 @@ fun MapScreen(
             mapView.overlays.add(pin)
         }
 
-        uiState.currentLocation?.let {
-            mapView.overlays.add(accuracyCircle)
-            mapView.overlays.add(currentMarker)
+        if (inspectedRun == null) {
+            uiState.currentLocation?.let {
+                mapView.overlays.add(accuracyCircle)
+                mapView.overlays.add(currentMarker)
+            }
         }
 
         val isLoopOverlap = displayedStart != null && displayedFinish != null &&
@@ -340,8 +346,15 @@ fun MapScreen(
     }
 
     // Update current location dot / heading chevron and accuracy halo independently of 500ms clock ticks
-    LaunchedEffect(uiState.currentLocation, uiState.currentAccuracyMeters) {
+    LaunchedEffect(uiState.currentLocation, uiState.currentAccuracyMeters, inspectedRun?.id) {
         val loc = uiState.currentLocation ?: return@LaunchedEffect
+        if (inspectedRun != null) {
+            // Saved-route preview should not be cluttered by the live location marker.
+            mapView.overlays.remove(accuracyCircle)
+            mapView.overlays.remove(currentMarker)
+            mapView.invalidate()
+            return@LaunchedEffect
+        }
         val curGeo = GeoPoint(loc.latitude, loc.longitude)
         val radius = loc.accuracyMeters.coerceIn(3f, 80f).toDouble()
         accuracyCircle.points = Polygon.pointsAsCircle(curGeo, radius)

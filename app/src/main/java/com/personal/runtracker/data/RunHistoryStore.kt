@@ -18,19 +18,29 @@ class RunHistoryStore(private val storageFile: File) {
 
     private val activeSnapshotFile: File
         get() = File(storageFile.parentFile ?: File("."), "active_run.json")
+    private val backupFile: File
+        get() = File(storageFile.parentFile ?: File("."), "${storageFile.name}.bak")
 
     fun loadAll(): List<SavedRun> {
         if (!storageFile.exists()) return emptyList()
+        val primary = runCatching { parseRuns(storageFile.readText()) }.getOrNull()
+        if (primary != null) return primary
+        // Main file is corrupt/unreadable: recover from the last known-good backup.
         return runCatching {
-            val raw = storageFile.readText()
-            if (raw.isBlank()) return emptyList()
-            val array = JSONArray(raw)
-            buildList {
-                for (i in 0 until array.length()) {
-                    add(parseRun(array.getJSONObject(i)))
-                }
-            }.sortedByDescending { it.startedAtMs }
+            if (!backupFile.exists()) emptyList()
+            else parseRuns(backupFile.readText())
         }.getOrDefault(emptyList())
+    }
+
+    private fun parseRuns(raw: String): List<SavedRun> {
+        if (raw.isBlank()) return emptyList()
+        val array = JSONArray(raw)
+        return buildList {
+            for (i in 0 until array.length()) {
+                // Skip an individual malformed run instead of losing the whole history.
+                runCatching { add(parseRun(array.getJSONObject(i))) }
+            }
+        }.sortedByDescending { it.startedAtMs }
     }
 
     fun saveRun(run: SavedRun): List<SavedRun> {
@@ -104,7 +114,10 @@ class RunHistoryStore(private val storageFile: File) {
     private fun persist(runs: List<SavedRun>) {
         val array = JSONArray()
         runs.forEach { array.put(serializeRun(it)) }
-        writeAtomic(storageFile, array.toString())
+        val content = array.toString()
+        writeAtomic(storageFile, content)
+        // Keep a last-known-good copy for corruption recovery; failure here is non-fatal.
+        runCatching { writeAtomic(backupFile, content) }
     }
 
     private fun writeAtomic(target: File, content: String) {

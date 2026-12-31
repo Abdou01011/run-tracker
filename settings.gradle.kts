@@ -24,5 +24,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "RunTracker"
+rootProject.name = "StravaAlternative"
 include(":app")

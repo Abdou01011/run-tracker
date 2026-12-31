@@ -1,7 +1,9 @@
 package com.personal.runtracker.data
 
 import com.personal.runtracker.model.ActiveRunSnapshot
+import com.personal.runtracker.model.GoalType
 import com.personal.runtracker.model.LapRecord
+import com.personal.runtracker.model.RunGoal
 import com.personal.runtracker.model.RunStatus
 import com.personal.runtracker.model.SavedRun
 import com.personal.runtracker.model.TrackPoint
@@ -72,6 +74,9 @@ class RunHistoryStore(private val storageFile: File) {
             snapshot.startPoint?.let { put("startPoint", serializePoint(it)) }
             put("laps", serializeLaps(snapshot.completedLaps))
             put("routePoints", serializePoints(snapshot.routePoints))
+            snapshot.goal?.let { put("goal", serializeGoal(it)) }
+            put("goalReached", snapshot.goalReached)
+            put("autoPaused", snapshot.autoPaused)
         }
         writeAtomic(activeSnapshotFile, obj.toString())
     }
@@ -98,7 +103,10 @@ class RunHistoryStore(private val storageFile: File) {
                 totalElevationGainMeters = obj.optDouble("totalElevationGainMeters", 0.0),
                 startPoint = if (obj.has("startPoint")) parsePoint(obj.getJSONObject("startPoint")) else null,
                 routePoints = parsePoints(obj.optJSONArray("routePoints") ?: JSONArray()),
-                completedLaps = parseLaps(obj.optJSONArray("laps") ?: JSONArray())
+                completedLaps = parseLaps(obj.optJSONArray("laps") ?: JSONArray()),
+                goal = obj.optJSONObject("goal")?.let { parseGoal(it) },
+                goalReached = obj.optBoolean("goalReached", false),
+                autoPaused = obj.optBoolean("autoPaused", false)
             )
         }.getOrNull()
     }
@@ -152,7 +160,21 @@ class RunHistoryStore(private val storageFile: File) {
         put("totalElevationGainMeters", run.totalElevationGainMeters)
         put("laps", serializeLaps(run.laps))
         put("routePoints", serializePoints(run.routePoints))
+        run.goal?.let { put("goal", serializeGoal(it)) }
+        put("goalReached", run.goalReached)
     }
+
+    private fun serializeGoal(goal: RunGoal): JSONObject = JSONObject().apply {
+        put("type", goal.type.name)
+        put("targetMeters", goal.targetMeters)
+        put("targetDurationMs", goal.targetDurationMs)
+    }
+
+    private fun parseGoal(obj: JSONObject): RunGoal = RunGoal(
+        type = RunStatusSafe.goalType(obj.optString("type", GoalType.NONE.name)),
+        targetMeters = obj.optDouble("targetMeters", 5000.0),
+        targetDurationMs = obj.optLong("targetDurationMs", 30 * 60 * 1000L)
+    )
 
     private fun serializeLaps(laps: List<LapRecord>): JSONArray = JSONArray().apply {
         laps.forEach { lap ->
@@ -192,7 +214,9 @@ class RunHistoryStore(private val storageFile: File) {
         totalDurationMs = obj.getLong("totalDurationMs"),
         totalElevationGainMeters = obj.optDouble("totalElevationGainMeters", 0.0),
         laps = parseLaps(obj.optJSONArray("laps") ?: JSONArray()),
-        routePoints = parsePoints(obj.optJSONArray("routePoints") ?: JSONArray())
+        routePoints = parsePoints(obj.optJSONArray("routePoints") ?: JSONArray()),
+        goal = obj.optJSONObject("goal")?.let { parseGoal(it) },
+        goalReached = obj.optBoolean("goalReached", false)
     )
 
     private fun parseLaps(lapsArray: JSONArray): List<LapRecord> = buildList {
@@ -230,6 +254,10 @@ class RunHistoryStore(private val storageFile: File) {
         elapsedRealtimeNanos = if (p.has("erns")) p.getLong("erns") else null
     )
 
+    private object RunStatusSafe {
+        fun goalType(raw: String): GoalType = runCatching { GoalType.valueOf(raw) }.getOrDefault(GoalType.NONE)
+    }
+
     companion object {
         fun writeGpxToCache(cacheDir: File, run: SavedRun): File {
             val dir = File(cacheDir, "gpx")
@@ -264,7 +292,7 @@ class RunHistoryStore(private val storageFile: File) {
             }
             return buildString {
                 appendLine("""<?xml version="1.0" encoding="UTF-8"?>""")
-                appendLine("""<gpx version="1.1" creator="RunTracker">""")
+                appendLine("""<gpx version="1.1" creator="StravaAlternative">""")
                 appendLine("  <trk>")
                 appendLine("    <name>Run ${iso.format(Date(run.startedAtMs))}</name>")
                 var currentSegment: Int? = null

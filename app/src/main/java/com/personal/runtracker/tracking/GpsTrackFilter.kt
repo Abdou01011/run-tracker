@@ -23,9 +23,11 @@ data class FilteredFixResult(
 class GpsTrackFilter(
     private val maxAccuracyMeters: Float = 25f,
     private val maxSpeedMps: Double = 12.5,
-    private val accelNoiseStdDevMps2: Double = 1.6,
+    private val accelNoiseStdDevMps2: Double = 2.4,
     private val minStepDistanceMeters: Double = 1.2,
-    private val elevationHysteresisMeters: Double = 3.0
+    private val elevationHysteresisMeters: Double = 3.0,
+    private val innovationGateSigmas: Double = 4.5,
+    private val minInnovationGateMeters: Double = 12.0
 ) {
     private class AxisKalman {
         var pos: Double = 0.0
@@ -154,12 +156,6 @@ class GpsTrackFilter(
             }
         }
 
-        lastRawTimestampMs = raw.timestampMs
-        if (raw.elapsedRealtimeNanos != null && raw.elapsedRealtimeNanos > 0L) {
-            lastRawElapsedNanos = raw.elapsedRealtimeNanos
-        }
-        lastAcceptedRawPoint = raw
-
         val sigmaM = raw.accuracyMeters.coerceAtLeast(3f).toDouble()
         if (!initialized) {
             initialized = true
@@ -171,6 +167,11 @@ class GpsTrackFilter(
             lastEmittedPoint = initialFiltered
             lastFilterUpdateTimestampMs = raw.timestampMs
             lastFilterUpdateElapsedNanos = raw.elapsedRealtimeNanos?.takeIf { it > 0L }
+            lastRawTimestampMs = raw.timestampMs
+            if (raw.elapsedRealtimeNanos != null && raw.elapsedRealtimeNanos > 0L) {
+                lastRawElapsedNanos = raw.elapsedRealtimeNanos
+            }
+            lastAcceptedRawPoint = raw
             updateElevation(raw.altitudeMeters)
             return FilteredFixResult(
                 accepted = true,
@@ -188,18 +189,40 @@ class GpsTrackFilter(
             curMonoNanos = raw.elapsedRealtimeNanos
         ).coerceIn(0.1, 15.0)
 
-        lastFilterUpdateTimestampMs = raw.timestampMs
-        if (raw.elapsedRealtimeNanos != null && raw.elapsedRealtimeNanos > 0L) {
-            lastFilterUpdateElapsedNanos = raw.elapsedRealtimeNanos
-        }
-
         val (measEast, measNorth) = GeoMath.latLonToLocalMeters(
             raw.latitude,
             raw.longitude,
             originLat,
             originLon
         )
-        val accelVariance = accelNoiseStdDevMps2 * accelNoiseStdDevMps2
+
+        // Innovation gate: reject multipath jumps that are far from the Kalman prediction.
+        // Only applied to short gaps so a long GPS outage does not wrongly discard a good fix.
+        if (dtSec <= 5.0) {
+            val predEast = eastFilter.pos + eastFilter.vel * dtSec
+            val predNorth = northFilter.pos + northFilter.vel * dtSec
+            val innovation = hypot(measEast - predEast, measNorth - predNorth)
+            val gate = maxOf(minInnovationGateMeters, innovationGateSigmas * sigmaM)
+            if (innovation > gate) {
+                return FilteredFixResult(accepted = false, rejectionReason = "filter_outlier")
+            }
+        }
+
+        lastRawTimestampMs = raw.timestampMs
+        if (raw.elapsedRealtimeNanos != null && raw.elapsedRealtimeNanos > 0L) {
+            lastRawElapsedNanos = raw.elapsedRealtimeNanos
+        }
+        lastAcceptedRawPoint = raw
+        lastFilterUpdateTimestampMs = raw.timestampMs
+        if (raw.elapsedRealtimeNanos != null && raw.elapsedRealtimeNanos > 0L) {
+            lastFilterUpdateElapsedNanos = raw.elapsedRealtimeNanos
+        }
+
+        // Adaptive process noise: smoother when slow/stationary, more responsive at speed.
+        val estimatedSpeed = (raw.speedMps?.toDouble() ?: hypot(eastFilter.vel, northFilter.vel))
+            .coerceAtLeast(0.0)
+        val accelStdDev = (0.5 + 0.2 * estimatedSpeed).coerceIn(0.5, accelNoiseStdDevMps2)
+        val accelVariance = accelStdDev * accelStdDev
         val filtEast = eastFilter.update(measEast, dtSec, sigmaM, accelVariance)
         val filtNorth = northFilter.update(measNorth, dtSec, sigmaM, accelVariance)
 

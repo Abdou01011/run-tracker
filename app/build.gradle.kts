@@ -67,8 +67,10 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
-    // Free OpenStreetMap map engine (no API key required)
-    implementation("org.osmdroid:osmdroid-android:6.1.20")
+    // Free OpenStreetMap vector map engine (OpenFreeMap styles need no API key)
+    implementation("org.maplibre.gl:android-sdk:11.11.0")
+    // Fused location provider for best GPS accuracy (falls back to LocationManager if unavailable)
+    implementation("com.google.android.gms:play-services-location:21.3.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

@@ -3,15 +3,20 @@ package com.personal.runtracker.tracking
 import com.personal.runtracker.data.RunHistoryStore
 import com.personal.runtracker.model.ActiveRunSnapshot
 import com.personal.runtracker.model.LapRecord
+import com.personal.runtracker.model.RunEvent
 import com.personal.runtracker.model.RunStatus
 import com.personal.runtracker.model.RunUiState
 import com.personal.runtracker.model.SavedRun
 import com.personal.runtracker.model.TrackPoint
+import com.personal.runtracker.settings.AppSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -21,11 +26,15 @@ import kotlin.math.round
 
 /**
  * Thread-safe run session state machine shared by the foreground GPS service and Compose UI.
+ *
+ * Beyond recording distance/laps it also handles goal tracking, auto-lap, auto-pause and
+ * emits one-shot [RunEvent]s for audio cues.
  */
 class RunSessionManager(
     private val historyStore: RunHistoryStore? = null,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
-    private val elapsedRealtimeMs: () -> Long = { System.nanoTime() / 1_000_000L }
+    private val elapsedRealtimeMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val settingsProvider: () -> AppSettings = { AppSettings() }
 ) {
     private val lock = Any()
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -42,8 +51,14 @@ class RunSessionManager(
     private var accumulatedTotalBeforeActiveMs: Long = 0L
     private var accumulatedLapBeforeActiveMs: Long = 0L
 
+    private var stationarySinceMonoMs: Long? = null
+    private var movingSinceMonoMs: Long? = null
+
     private val _uiState = MutableStateFlow(RunUiState())
     val uiState: StateFlow<RunUiState> = _uiState.asStateFlow()
+
+    private val _events = MutableSharedFlow<RunEvent>(extraBufferCapacity = 16)
+    val events: SharedFlow<RunEvent> = _events.asSharedFlow()
 
     init {
         if (historyStore != null) {
@@ -54,6 +69,10 @@ class RunSessionManager(
                 }
             }
         }
+    }
+
+    private fun emitEvent(event: RunEvent) {
+        _events.tryEmit(event)
     }
 
     fun restoreActiveRunIfPresent() {
@@ -73,6 +92,8 @@ class RunSessionManager(
                 accumulatedLapBeforeActiveMs = snapshot.accumulatedLapMs
                 currentSegmentIndex = snapshot.currentSegmentIndex
                 activeSegmentStartRealtimeMs = elapsedRealtimeMs()
+                stationarySinceMonoMs = null
+                movingSinceMonoMs = null
 
                 // Always restore as PAUSED so dead-process downtime isn't counted as running.
                 _uiState.value = _uiState.value.copy(
@@ -85,10 +106,14 @@ class RunSessionManager(
                     lapElapsedMs = snapshot.accumulatedLapMs,
                     lapElevationGainMeters = snapshot.lapElevationGainMeters,
                     rollingPaceSecondsPerKm = null,
+                    rollingSpeedMps = null,
                     totalDistanceMeters = snapshot.totalDistanceMeters,
                     totalElapsedMs = snapshot.accumulatedTotalMs,
                     totalElevationGainMeters = snapshot.totalElevationGainMeters,
-                    completedLaps = snapshot.completedLaps
+                    completedLaps = snapshot.completedLaps,
+                    goal = snapshot.goal,
+                    goalReached = snapshot.goalReached,
+                    autoPaused = false
                 )
             }
         }
@@ -122,6 +147,7 @@ class RunSessionManager(
     fun startRun() {
         val snapshot: ActiveRunSnapshot
         synchronized(lock) {
+            val settings = settingsProvider()
             val nowWall = nowMs()
             val nowMono = elapsedRealtimeMs()
             trackFilter.reset()
@@ -134,6 +160,8 @@ class RunSessionManager(
             lastSnapshotSaveRealtimeMs = nowMono
             accumulatedTotalBeforeActiveMs = 0L
             accumulatedLapBeforeActiveMs = 0L
+            stationarySinceMonoMs = null
+            movingSinceMonoMs = null
 
             val currentLoc = _uiState.value.currentLocation
             val canSeedStart = currentLoc != null && currentLoc.accuracyMeters <= 25f
@@ -161,10 +189,14 @@ class RunSessionManager(
                 lapElapsedMs = 0L,
                 lapElevationGainMeters = 0.0,
                 rollingPaceSecondsPerKm = null,
+                rollingSpeedMps = null,
                 totalDistanceMeters = 0.0,
                 totalElapsedMs = 0L,
                 totalElevationGainMeters = 0.0,
-                completedLaps = emptyList()
+                completedLaps = emptyList(),
+                goal = settings.goal,
+                goalReached = false,
+                autoPaused = false
             )
             snapshot = buildSnapshotLocked(_uiState.value, 0L, 0L)
         }
@@ -172,53 +204,55 @@ class RunSessionManager(
     }
 
     fun pauseRun() {
-        val snapshot: ActiveRunSnapshot
-        synchronized(lock) {
-            val state = _uiState.value
-            if (state.status != RunStatus.RECORDING) return
-            val nowMono = elapsedRealtimeMs()
-            val delta = (nowMono - activeSegmentStartRealtimeMs).coerceAtLeast(0L)
-            accumulatedTotalBeforeActiveMs += delta
-            accumulatedLapBeforeActiveMs += delta
-            lastSnapshotSaveRealtimeMs = nowMono
-
-            val updated = state.copy(
-                status = RunStatus.PAUSED,
-                totalElapsedMs = accumulatedTotalBeforeActiveMs,
-                lapElapsedMs = accumulatedLapBeforeActiveMs,
-                rollingPaceSecondsPerKm = null
-            )
-            _uiState.value = updated
-            snapshot = buildSnapshotLocked(
-                updated,
-                accumulatedTotalBeforeActiveMs,
-                accumulatedLapBeforeActiveMs
-            )
-        }
+        val snapshot = synchronized(lock) {
+            pauseLocked(elapsedRealtimeMs(), auto = false)
+        } ?: return
         persistActiveSnapshot(snapshot)
     }
 
     fun resumeRun() {
-        val snapshot: ActiveRunSnapshot
-        synchronized(lock) {
-            val state = _uiState.value
-            if (state.status != RunStatus.PAUSED) return
-            val nowMono = elapsedRealtimeMs()
-            trackFilter.onResume()
-            rollingWindow.clear()
-            currentSegmentIndex += 1
-            activeSegmentStartRealtimeMs = nowMono
-            lastSnapshotSaveRealtimeMs = nowMono
-
-            val updated = state.copy(status = RunStatus.RECORDING)
-            _uiState.value = updated
-            snapshot = buildSnapshotLocked(
-                updated,
-                accumulatedTotalBeforeActiveMs,
-                accumulatedLapBeforeActiveMs
-            )
-        }
+        val snapshot = synchronized(lock) {
+            resumeLocked(elapsedRealtimeMs())
+        } ?: return
         persistActiveSnapshot(snapshot)
+    }
+
+    private fun pauseLocked(nowMono: Long, auto: Boolean): ActiveRunSnapshot? {
+        val state = _uiState.value
+        if (state.status != RunStatus.RECORDING) return null
+        val delta = (nowMono - activeSegmentStartRealtimeMs).coerceAtLeast(0L)
+        accumulatedTotalBeforeActiveMs += delta
+        accumulatedLapBeforeActiveMs += delta
+        lastSnapshotSaveRealtimeMs = nowMono
+        stationarySinceMonoMs = null
+        movingSinceMonoMs = null
+
+        val updated = state.copy(
+            status = RunStatus.PAUSED,
+            totalElapsedMs = accumulatedTotalBeforeActiveMs,
+            lapElapsedMs = accumulatedLapBeforeActiveMs,
+            rollingPaceSecondsPerKm = null,
+            rollingSpeedMps = null,
+            autoPaused = auto
+        )
+        _uiState.value = updated
+        return buildSnapshotLocked(updated, accumulatedTotalBeforeActiveMs, accumulatedLapBeforeActiveMs)
+    }
+
+    private fun resumeLocked(nowMono: Long): ActiveRunSnapshot? {
+        val state = _uiState.value
+        if (state.status != RunStatus.PAUSED) return null
+        trackFilter.onResume()
+        rollingWindow.clear()
+        currentSegmentIndex += 1
+        activeSegmentStartRealtimeMs = nowMono
+        lastSnapshotSaveRealtimeMs = nowMono
+        stationarySinceMonoMs = null
+        movingSinceMonoMs = null
+
+        val updated = state.copy(status = RunStatus.RECORDING, autoPaused = false)
+        _uiState.value = updated
+        return buildSnapshotLocked(updated, accumulatedTotalBeforeActiveMs, accumulatedLapBeforeActiveMs)
     }
 
     /**
@@ -226,51 +260,56 @@ class RunSessionManager(
      * current lap time, pace, and distance to zero while preserving cumulative totals.
      */
     fun recordLap() {
-        val snapshot: ActiveRunSnapshot
-        synchronized(lock) {
-            val state = _uiState.value
-            if (state.status != RunStatus.RECORDING && state.status != RunStatus.PAUSED) return
-
-            val nowWall = nowMs()
-            val nowMono = elapsedRealtimeMs()
-            val activeDelta = if (state.status == RunStatus.RECORDING) {
-                (nowMono - activeSegmentStartRealtimeMs).coerceAtLeast(0L)
-            } else {
-                0L
-            }
-
-            val finalTotalMs = accumulatedTotalBeforeActiveMs + activeDelta
-            val finalLapMs = accumulatedLapBeforeActiveMs + activeDelta
-
-            val completed = LapRecord(
-                lapNumber = state.currentLapNumber,
-                distanceMeters = state.lapDistanceMeters,
-                durationMs = finalLapMs,
-                elevationGainMeters = state.lapElevationGainMeters,
-                startTimeMs = currentLapStartWallMs,
-                endTimeMs = nowWall
-            )
-
-            accumulatedTotalBeforeActiveMs = finalTotalMs
-            accumulatedLapBeforeActiveMs = 0L
-            activeSegmentStartRealtimeMs = nowMono
-            currentLapStartWallMs = nowWall
-            lastSnapshotSaveRealtimeMs = nowMono
-            rollingWindow.clear()
-
-            val updated = state.copy(
-                completedLaps = state.completedLaps + completed,
-                currentLapNumber = state.currentLapNumber + 1,
-                lapDistanceMeters = 0.0,
-                lapElapsedMs = 0L,
-                lapElevationGainMeters = 0.0,
-                rollingPaceSecondsPerKm = null,
-                totalElapsedMs = finalTotalMs
-            )
-            _uiState.value = updated
-            snapshot = buildSnapshotLocked(updated, finalTotalMs, 0L)
-        }
+        val snapshot = synchronized(lock) {
+            recordLapLocked(nowMs(), elapsedRealtimeMs())
+        } ?: return
         persistActiveSnapshot(snapshot)
+    }
+
+    private fun recordLapLocked(nowWall: Long, nowMono: Long): ActiveRunSnapshot? {
+        val state = _uiState.value
+        if (state.status != RunStatus.RECORDING && state.status != RunStatus.PAUSED) return null
+
+        val activeDelta = if (state.status == RunStatus.RECORDING) {
+            (nowMono - activeSegmentStartRealtimeMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+
+        val finalTotalMs = accumulatedTotalBeforeActiveMs + activeDelta
+        val finalLapMs = accumulatedLapBeforeActiveMs + activeDelta
+
+        val completed = LapRecord(
+            lapNumber = state.currentLapNumber,
+            distanceMeters = state.lapDistanceMeters,
+            durationMs = finalLapMs,
+            elevationGainMeters = state.lapElevationGainMeters,
+            startTimeMs = currentLapStartWallMs,
+            endTimeMs = nowWall
+        )
+
+        accumulatedTotalBeforeActiveMs = finalTotalMs
+        accumulatedLapBeforeActiveMs = 0L
+        activeSegmentStartRealtimeMs = nowMono
+        currentLapStartWallMs = nowWall
+        lastSnapshotSaveRealtimeMs = nowMono
+        rollingWindow.clear()
+        stationarySinceMonoMs = null
+        movingSinceMonoMs = null
+
+        val updated = state.copy(
+            completedLaps = state.completedLaps + completed,
+            currentLapNumber = state.currentLapNumber + 1,
+            lapDistanceMeters = 0.0,
+            lapElapsedMs = 0L,
+            lapElevationGainMeters = 0.0,
+            rollingPaceSecondsPerKm = null,
+            rollingSpeedMps = null,
+            totalElapsedMs = finalTotalMs
+        )
+        _uiState.value = updated
+        emitEvent(RunEvent.LapCompleted(completed))
+        return buildSnapshotLocked(updated, finalTotalMs, 0L)
     }
 
     fun stopRun() {
@@ -314,7 +353,9 @@ class RunSessionManager(
                     totalDurationMs = finalTotalMs,
                     totalElevationGainMeters = state.totalElevationGainMeters,
                     laps = finalLaps,
-                    routePoints = state.routePoints
+                    routePoints = state.routePoints,
+                    goal = state.goal,
+                    goalReached = state.goalReached
                 )
             } else {
                 null
@@ -326,6 +367,8 @@ class RunSessionManager(
                 state.savedRuns
             }
 
+            stationarySinceMonoMs = null
+            movingSinceMonoMs = null
             _uiState.value = state.copy(
                 status = RunStatus.FINISHED,
                 finishPoint = finish,
@@ -333,9 +376,12 @@ class RunSessionManager(
                 lapElapsedMs = finalLapMs,
                 completedLaps = finalLaps,
                 rollingPaceSecondsPerKm = null,
+                rollingSpeedMps = null,
+                autoPaused = false,
                 savedRuns = updatedHistory
             )
             runToPersist = savedRun
+            emitEvent(RunEvent.RunFinished(savedRun))
         }
 
         val store = historyStore ?: return
@@ -360,6 +406,8 @@ class RunSessionManager(
             accumulatedLapBeforeActiveMs = 0L
             currentSegmentIndex = 0
             lastSnapshotSaveRealtimeMs = 0L
+            stationarySinceMonoMs = null
+            movingSinceMonoMs = null
             val cur = _uiState.value
             _uiState.value = cur.copy(
                 status = RunStatus.IDLE,
@@ -371,10 +419,14 @@ class RunSessionManager(
                 lapElapsedMs = 0L,
                 lapElevationGainMeters = 0.0,
                 rollingPaceSecondsPerKm = null,
+                rollingSpeedMps = null,
                 totalDistanceMeters = 0.0,
                 totalElapsedMs = 0L,
                 totalElevationGainMeters = 0.0,
-                completedLaps = emptyList()
+                completedLaps = emptyList(),
+                goal = null,
+                goalReached = false,
+                autoPaused = false
             )
         }
         val store = historyStore ?: return
@@ -415,10 +467,15 @@ class RunSessionManager(
             val delta = (nowMono - activeSegmentStartRealtimeMs).coerceAtLeast(0L)
             val totalMs = accumulatedTotalBeforeActiveMs + delta
             val lapMs = accumulatedLapBeforeActiveMs + delta
-            val updated = state.copy(
+            var updated = state.copy(
                 totalElapsedMs = totalMs,
                 lapElapsedMs = lapMs
             )
+            val goal = updated.goal
+            if (goal != null && !updated.goalReached && goal.isReached(updated.totalDistanceMeters, totalMs)) {
+                updated = updated.copy(goalReached = true)
+                emitEvent(RunEvent.GoalReached)
+            }
             _uiState.value = updated
 
             if (historyStore != null && nowMono - lastSnapshotSaveRealtimeMs >= 10_000L) {
@@ -436,73 +493,138 @@ class RunSessionManager(
      * runs the Kalman/outlier filter to update the route polyline, distance, elevation, and pace.
      */
     fun onLocationUpdate(point: TrackPoint, isHighAccuracyGps: Boolean = true) {
+        var snapshotToPersist: ActiveRunSnapshot? = null
         synchronized(lock) {
-            val state = _uiState.value
-            val updatedStateBase = if (isHighAccuracyGps || !state.hasGpsLock) {
-                state.copy(
+            val settings = settingsProvider()
+            var state = _uiState.value
+            if (isHighAccuracyGps || !state.hasGpsLock) {
+                state = state.copy(
                     currentLocation = point,
                     currentAccuracyMeters = point.accuracyMeters,
                     hasGpsLock = isHighAccuracyGps && point.accuracyMeters <= 25f
                 )
-            } else {
-                state
+                _uiState.value = state
             }
 
-            if (state.status != RunStatus.RECORDING || !isHighAccuracyGps) {
-                _uiState.value = updatedStateBase
-                return
+            // Auto-resume when moving again after an auto-pause.
+            if (state.status == RunStatus.PAUSED && state.autoPaused &&
+                settings.autoPauseEnabled && isHighAccuracyGps
+            ) {
+                val nowMono = elapsedRealtimeMs()
+                val speed = point.speedMps ?: 0f
+                if (speed >= AUTO_RESUME_SPEED_MPS) {
+                    val since = movingSinceMonoMs ?: nowMono.also { movingSinceMonoMs = it }
+                    if (nowMono - since >= AUTO_RESUME_CONFIRM_MS) {
+                        val snap = resumeLocked(nowMono)
+                        if (snap != null) {
+                            snapshotToPersist = snap
+                            emitEvent(RunEvent.AutoResumed)
+                        }
+                        state = _uiState.value
+                    } else {
+                        return@synchronized
+                    }
+                } else {
+                    movingSinceMonoMs = null
+                    return@synchronized
+                }
             }
 
+            if (state.status != RunStatus.RECORDING || !isHighAccuracyGps) return@synchronized
+
+            val nowMono = elapsedRealtimeMs()
             val taggedRaw = point.copy(
                 lapNumber = state.currentLapNumber,
                 segmentIndex = currentSegmentIndex
             )
             val filtered = trackFilter.process(taggedRaw)
-            if (!filtered.accepted || filtered.filteredPoint == null) {
-                _uiState.value = updatedStateBase
-                return
-            }
+            if (!filtered.accepted) return@synchronized
 
-            val acceptedPt = filtered.filteredPoint.copy(
+            val acceptedPt = filtered.filteredPoint?.copy(
                 lapNumber = state.currentLapNumber,
                 segmentIndex = currentSegmentIndex
             )
-            val newStart = updatedStateBase.startPoint ?: acceptedPt
-            val newRoute = updatedStateBase.routePoints + acceptedPt
-            val segDist = filtered.segmentDistanceMeters
-            val elevDelta = filtered.elevationGainDeltaMeters
+            if (acceptedPt != null) {
+                val base = _uiState.value
+                val newStart = base.startPoint ?: acceptedPt
+                val newRoute = base.routePoints + acceptedPt
+                val segDist = filtered.segmentDistanceMeters
+                val elevDelta = filtered.elevationGainDeltaMeters
 
-            val newTotalDist = updatedStateBase.totalDistanceMeters + segDist
-            val newLapDist = updatedStateBase.lapDistanceMeters + segDist
+                val newTotalDist = base.totalDistanceMeters + segDist
+                val newLapDist = base.lapDistanceMeters + segDist
 
-            rollingWindow.addLast(acceptedPt to newTotalDist)
-            while (rollingWindow.size > 2) {
-                val oldest = rollingWindow.first()
-                val ageMs = pointSpanMs(oldest.first, acceptedPt)
-                val spanMeters = newTotalDist - oldest.second
-                if (ageMs > 12_000L && spanMeters > 35.0) {
-                    rollingWindow.removeFirst()
-                } else {
-                    break
+                rollingWindow.addLast(acceptedPt to newTotalDist)
+                while (rollingWindow.size > 2) {
+                    val oldest = rollingWindow.first()
+                    val ageMs = pointSpanMs(oldest.first, acceptedPt)
+                    val spanMeters = newTotalDist - oldest.second
+                    if (ageMs > 12_000L && spanMeters > 35.0) {
+                        rollingWindow.removeFirst()
+                    } else {
+                        break
+                    }
+                }
+
+                val rollingPace = computeBlendedRollingPace(acceptedPt)
+                val activeDelta = (nowMono - activeSegmentStartRealtimeMs).coerceAtLeast(0L)
+                var updated = base.copy(
+                    currentLocation = acceptedPt,
+                    routePoints = newRoute,
+                    startPoint = newStart,
+                    lapDistanceMeters = newLapDist,
+                    lapElevationGainMeters = base.lapElevationGainMeters + elevDelta,
+                    totalDistanceMeters = newTotalDist,
+                    totalElevationGainMeters = base.totalElevationGainMeters + elevDelta,
+                    rollingPaceSecondsPerKm = rollingPace,
+                    rollingSpeedMps = rollingPace?.let { (1000.0 / it).toFloat() } ?: acceptedPt.speedMps,
+                    totalElapsedMs = accumulatedTotalBeforeActiveMs + activeDelta,
+                    lapElapsedMs = accumulatedLapBeforeActiveMs + activeDelta
+                )
+
+                // Goal check (distance goals complete on a fix; duration goals complete on clock ticks).
+                val goal = updated.goal
+                if (goal != null && !updated.goalReached &&
+                    goal.isReached(updated.totalDistanceMeters, updated.totalElapsedMs)
+                ) {
+                    updated = updated.copy(goalReached = true)
+                    emitEvent(RunEvent.GoalReached)
+                }
+
+                _uiState.value = updated
+            }
+
+            // Auto-pause when stationary for a sustained period. Runs even when the filter drops
+            // the fix as stationary deadband (filteredPoint == null), otherwise a standing runner
+            // would never arm the pause timer.
+            if (settings.autoPauseEnabled) {
+                val speed = acceptedPt?.speedMps ?: point.speedMps ?: 0f
+                if (speed < AUTO_PAUSE_SPEED_MPS) {
+                    val since = stationarySinceMonoMs ?: nowMono.also { stationarySinceMonoMs = it }
+                    if (nowMono - since >= AUTO_PAUSE_STATIONARY_MS) {
+                        val snap = pauseLocked(nowMono, auto = true)
+                        if (snap != null) {
+                            snapshotToPersist = snap
+                            emitEvent(RunEvent.AutoPaused)
+                        }
+                        return@synchronized
+                    }
+                } else if (speed > AUTO_RESUME_SPEED_MPS) {
+                    stationarySinceMonoMs = null
                 }
             }
 
-            val rollingPace = computeBlendedRollingPace(acceptedPt)
-            val nowMono = elapsedRealtimeMs()
-            val activeDelta = (nowMono - activeSegmentStartRealtimeMs).coerceAtLeast(0L)
-
-            _uiState.value = updatedStateBase.copy(
-                currentLocation = acceptedPt,
-                routePoints = newRoute,
-                startPoint = newStart,
-                lapDistanceMeters = newLapDist,
-                lapElevationGainMeters = updatedStateBase.lapElevationGainMeters + elevDelta,
-                totalDistanceMeters = newTotalDist,
-                totalElevationGainMeters = updatedStateBase.totalElevationGainMeters + elevDelta,
-                rollingPaceSecondsPerKm = rollingPace,
-                totalElapsedMs = accumulatedTotalBeforeActiveMs + activeDelta,
-                lapElapsedMs = accumulatedLapBeforeActiveMs + activeDelta
-            )
+            // Auto-lap every configured distance while recording.
+            val autoLapMeters = settings.autoLapMeters
+            if (settings.lapsEnabled && autoLapMeters != null &&
+                _uiState.value.lapDistanceMeters >= autoLapMeters
+            ) {
+                val snap = recordLapLocked(nowMs(), nowMono)
+                if (snap != null) snapshotToPersist = snap
+            }
+        }
+        if (snapshotToPersist != null) {
+            persistActiveSnapshot(snapshotToPersist!!)
         }
     }
 
@@ -563,7 +685,10 @@ class RunSessionManager(
         totalElevationGainMeters = state.totalElevationGainMeters,
         startPoint = state.startPoint,
         routePoints = state.routePoints,
-        completedLaps = state.completedLaps
+        completedLaps = state.completedLaps,
+        goal = state.goal,
+        goalReached = state.goalReached,
+        autoPaused = state.autoPaused
     )
 
     private fun persistActiveSnapshot(snapshot: ActiveRunSnapshot) {
@@ -571,5 +696,12 @@ class RunSessionManager(
         ioScope.launch {
             ioMutex.withLock { store.saveActiveSnapshot(snapshot) }
         }
+    }
+
+    companion object {
+        const val AUTO_PAUSE_SPEED_MPS = 0.5f
+        const val AUTO_RESUME_SPEED_MPS = 0.9f
+        const val AUTO_PAUSE_STATIONARY_MS = 8_000L
+        const val AUTO_RESUME_CONFIRM_MS = 3_000L
     }
 }

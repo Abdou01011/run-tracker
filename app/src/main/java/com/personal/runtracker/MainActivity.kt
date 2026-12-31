@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -19,12 +20,15 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Assessment
-import androidx.compose.material.icons.rounded.Map
+import androidx.compose.material.icons.rounded.DirectionsRun
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -33,6 +37,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -41,29 +46,37 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.personal.runtracker.location.RunTrackingService
 import com.personal.runtracker.model.SavedRun
 import com.personal.runtracker.ui.MapScreen
+import com.personal.runtracker.ui.SettingsScreen
 import com.personal.runtracker.ui.TotalsAndLapsScreen
+import com.personal.runtracker.ui.theme.LocalWoodyEdition
 import com.personal.runtracker.ui.theme.RunTrackerTheme
-import com.personal.runtracker.ui.theme.SlateSurface
 
 private enum class AppWindow {
-    MAP,
-    TOTALS
+    RUN,
+    ACTIVITY,
+    SETTINGS
 }
 
 class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
 
         val app = application as RunTrackerApp
         val sessionManager = app.sessionManager
+        val settingsStore = app.settingsStore
 
         setContent {
-            RunTrackerTheme {
+            val settings by settingsStore.settings.collectAsStateWithLifecycle()
+            RunTrackerTheme(edition = settings.themeEdition) {
+                val palette = LocalWoodyEdition.current
                 val lifecycleOwner = LocalLifecycleOwner.current
                 val uiState by sessionManager.uiState.collectAsStateWithLifecycle()
-                var currentWindow by rememberSaveable { mutableStateOf(AppWindow.MAP) }
+                var currentWindow by rememberSaveable { mutableStateOf(AppWindow.RUN) }
                 var inspectedRun by remember { mutableStateOf<SavedRun?>(null) }
 
                 var hasLocationPermission by remember {
@@ -142,24 +155,42 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                BackHandler(enabled = currentWindow == AppWindow.TOTALS) {
-                    currentWindow = AppWindow.MAP
+                BackHandler(enabled = currentWindow != AppWindow.RUN) {
+                    currentWindow = AppWindow.RUN
+                }
+
+                val updateSettings: (com.personal.runtracker.settings.AppSettings) -> Unit = { updated ->
+                    settingsStore.update { updated }
                 }
 
                 Scaffold(
+                    containerColor = palette.bg,
                     bottomBar = {
-                        NavigationBar {
+                        NavigationBar(
+                            containerColor = palette.surface,
+                            contentColor = palette.text,
+                            tonalElevation = 0.dp
+                        ) {
                             NavigationBarItem(
-                                selected = currentWindow == AppWindow.MAP,
-                                onClick = { currentWindow = AppWindow.MAP },
-                                icon = { Icon(Icons.Rounded.Map, contentDescription = null) },
-                                label = { Text("Map & Lap") }
+                                selected = currentWindow == AppWindow.RUN,
+                                onClick = { currentWindow = AppWindow.RUN },
+                                icon = { Icon(Icons.Rounded.DirectionsRun, contentDescription = null) },
+                                label = { Text("RUN") },
+                                colors = navItemColors(palette)
                             )
                             NavigationBarItem(
-                                selected = currentWindow == AppWindow.TOTALS,
-                                onClick = { currentWindow = AppWindow.TOTALS },
+                                selected = currentWindow == AppWindow.ACTIVITY,
+                                onClick = { currentWindow = AppWindow.ACTIVITY },
                                 icon = { Icon(Icons.Rounded.Assessment, contentDescription = null) },
-                                label = { Text("Totals & Laps") }
+                                label = { Text("ACTIVITY") },
+                                colors = navItemColors(palette)
+                            )
+                            NavigationBarItem(
+                                selected = currentWindow == AppWindow.SETTINGS,
+                                onClick = { currentWindow = AppWindow.SETTINGS },
+                                icon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
+                                label = { Text("SETTINGS") },
+                                colors = navItemColors(palette)
                             )
                         }
                     }
@@ -173,9 +204,10 @@ class MainActivity : ComponentActivity() {
                         MapScreen(
                             uiState = uiState,
                             inspectedRun = inspectedRun,
-                            isMapActive = currentWindow == AppWindow.MAP,
+                            isMapActive = currentWindow == AppWindow.RUN,
                             hasLocationPermission = hasLocationPermission,
                             showBatteryPrompt = !isIgnoringBatteryOptimizations && !batteryPromptDismissed,
+                            settings = settings,
                             onOpenBatterySettings = {
                                 runCatching {
                                     startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
@@ -223,14 +255,19 @@ class MainActivity : ComponentActivity() {
                                 inspectedRun = null
                             },
                             onOpenTotalsWindow = {
-                                currentWindow = AppWindow.TOTALS
-                            }
+                                currentWindow = AppWindow.ACTIVITY
+                            },
+                            onOpenSettings = {
+                                currentWindow = AppWindow.SETTINGS
+                            },
+                            onUpdateSettings = updateSettings
                         )
 
-                        if (currentWindow == AppWindow.TOTALS) {
+                        if (currentWindow == AppWindow.ACTIVITY) {
                             TotalsAndLapsScreen(
                                 uiState = uiState,
-                                onBackToMap = { currentWindow = AppWindow.MAP },
+                                settings = settings,
+                                onBackToMap = { currentWindow = AppWindow.RUN },
                                 onRecordLap = {
                                     RunTrackingService.sendAction(
                                         this@MainActivity,
@@ -239,7 +276,7 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onInspectRunOnMap = { run ->
                                     inspectedRun = run
-                                    currentWindow = AppWindow.MAP
+                                    currentWindow = AppWindow.RUN
                                 },
                                 onDeleteRun = { id ->
                                     sessionManager.deleteSavedRun(id)
@@ -249,7 +286,15 @@ class MainActivity : ComponentActivity() {
                                 },
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .background(SlateSurface)
+                                    .background(palette.bg)
+                            )
+                        }
+
+                        if (currentWindow == AppWindow.SETTINGS) {
+                            SettingsScreen(
+                                settings = settings,
+                                onUpdateSettings = updateSettings,
+                                modifier = Modifier.fillMaxSize()
                             )
                         }
                     }
@@ -257,6 +302,16 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    @Composable
+    private fun navItemColors(palette: com.personal.runtracker.ui.theme.WoodyEdition) =
+        NavigationBarItemDefaults.colors(
+            selectedIconColor = palette.accent,
+            selectedTextColor = palette.accent,
+            indicatorColor = palette.accent.copy(alpha = 0.14f),
+            unselectedIconColor = palette.muted,
+            unselectedTextColor = palette.muted
+        )
 
     private fun checkLocationPermission(): Boolean {
         val fine = ContextCompat.checkSelfPermission(

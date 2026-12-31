@@ -1,5 +1,9 @@
 package com.personal.runtracker.data
 
+import com.personal.runtracker.model.ActiveRunSnapshot
+import com.personal.runtracker.model.GoalType
+import com.personal.runtracker.model.RunGoal
+import com.personal.runtracker.model.RunStatus
 import com.personal.runtracker.model.SavedRun
 import com.personal.runtracker.model.TrackPoint
 import org.json.JSONArray
@@ -70,5 +74,58 @@ class RunHistoryStoreTest {
         val loaded = store.loadAll()
         assertEquals(1, loaded.size)
         assertEquals("valid-1", loaded.first().id)
+    }
+
+    @Test
+    fun goalFields_roundTripThroughSaveAndLoad() {
+        val file = File(tempFolder.root, "run_history.json")
+        val store = RunHistoryStore(file)
+        val goal = RunGoal(GoalType.DISTANCE, targetMeters = 10_000.0)
+        store.saveRun(sampleRun("goal-run").copy(goal = goal, goalReached = true))
+
+        val loaded = store.loadAll().first()
+        assertEquals(GoalType.DISTANCE, loaded.goal?.type)
+        assertEquals(10_000.0, loaded.goal!!.targetMeters, 1e-6)
+        assertEquals(true, loaded.goalReached)
+    }
+
+    @Test
+    fun activeSnapshot_roundTripsGoalAndAutoPause() {
+        val file = File(tempFolder.root, "run_history.json")
+        val store = RunHistoryStore(file)
+        val snapshot = ActiveRunSnapshot(
+            status = RunStatus.PAUSED,
+            runStartWallMs = 1_700_000_000_000L,
+            currentLapStartWallMs = 1_700_000_010_000L,
+            accumulatedTotalMs = 120_000L,
+            accumulatedLapMs = 30_000L,
+            currentLapNumber = 2,
+            currentSegmentIndex = 1,
+            lapDistanceMeters = 500.0,
+            lapElevationGainMeters = 4.0,
+            totalDistanceMeters = 1500.0,
+            totalElevationGainMeters = 12.0,
+            startPoint = TrackPoint(36.75, 3.05, 10.0, 1_700_000_001_000L, 4f),
+            routePoints = emptyList(),
+            completedLaps = emptyList(),
+            goal = RunGoal(GoalType.DURATION, targetDurationMs = 30 * 60_000L),
+            goalReached = true,
+            autoPaused = true
+        )
+        store.saveActiveSnapshot(snapshot)
+
+        val loaded = store.loadActiveSnapshot()!!
+        assertEquals(RunStatus.PAUSED, loaded.status)
+        assertEquals(2, loaded.currentLapNumber)
+        assertEquals(1, loaded.currentSegmentIndex)
+        assertEquals(1500.0, loaded.totalDistanceMeters, 1e-6)
+        assertEquals(GoalType.DURATION, loaded.goal?.type)
+        assertEquals(30 * 60_000L, loaded.goal!!.targetDurationMs)
+        assertEquals(true, loaded.goalReached)
+        assertEquals(true, loaded.autoPaused)
+        assertEquals(120_000L, loaded.accumulatedTotalMs)
+
+        store.clearActiveSnapshot()
+        assertEquals(null, store.loadActiveSnapshot())
     }
 }

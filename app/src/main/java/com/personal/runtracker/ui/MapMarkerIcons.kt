@@ -11,14 +11,23 @@ import android.graphics.drawable.Drawable
 
 object MapMarkerIcons {
 
-    fun createCurrentLocationDrawable(context: Context): Drawable {
+    const val DEFAULT_ACCENT = 0xFF00F0FF.toInt()
+    const val DEFAULT_ACCENT_2 = 0xFFFF0055.toInt()
+    const val DEFAULT_MINT = 0xFF00FFAA.toInt()
+    const val DEFAULT_DANGER = 0xFFFF3377.toInt()
+    const val DEFAULT_DARK = 0xFF050910.toInt()
+
+    fun createCurrentLocationDrawable(
+        context: Context,
+        accentColor: Int = DEFAULT_ACCENT
+    ): Drawable {
         val sizePx = dpToPx(context, 28f)
         val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         val c = sizePx / 2f
 
         val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(60, 0, 0, 0)
+            color = Color.argb(80, 0, 0, 0)
             style = Paint.Style.FILL
         }
         canvas.drawCircle(c, c + 1.5f, c * 0.72f, shadowPaint)
@@ -30,7 +39,7 @@ object MapMarkerIcons {
         canvas.drawCircle(c, c, c * 0.68f, borderPaint)
 
         val innerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#2563EB")
+            color = accentColor
             style = Paint.Style.FILL
         }
         canvas.drawCircle(c, c, c * 0.46f, innerPaint)
@@ -38,11 +47,16 @@ object MapMarkerIcons {
         return BitmapDrawable(context.resources, bmp)
     }
 
-    fun createHeadingChevronDrawable(context: Context): Drawable {
+    fun createHeadingChevronDrawable(
+        context: Context,
+        accentColor: Int = DEFAULT_ACCENT,
+        rotationDeg: Float = 0f
+    ): Drawable {
         val sizePx = dpToPx(context, 34f)
         val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         val c = sizePx / 2f
+        if (rotationDeg != 0f) canvas.rotate(rotationDeg, c, c)
 
         // White outer arrow pointing North (0 deg)
         val outer = Path().apply {
@@ -67,7 +81,7 @@ object MapMarkerIcons {
             close()
         }
         val bluePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#2563EB")
+            color = accentColor
             style = Paint.Style.FILL
         }
         canvas.drawPath(inner, bluePaint)
@@ -75,17 +89,18 @@ object MapMarkerIcons {
         return BitmapDrawable(context.resources, bmp)
     }
 
-    fun createLapPinDrawable(context: Context, lapNumber: Int): Drawable {
+    fun createLapPinDrawable(
+        context: Context,
+        lapNumber: Int,
+        primaryColor: Int = DEFAULT_ACCENT_2,
+        secondaryColor: Int = DEFAULT_ACCENT
+    ): Drawable {
         val sizePx = dpToPx(context, 24f)
         val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         val c = sizePx / 2f
 
-        val bgColor = if (lapNumber % 2 == 1) {
-            Color.parseColor("#FF4D00")
-        } else {
-            Color.parseColor("#2563EB")
-        }
+        val bgColor = if (lapNumber % 2 == 1) primaryColor else secondaryColor
 
         val whitePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
@@ -112,7 +127,12 @@ object MapMarkerIcons {
         return BitmapDrawable(context.resources, bmp)
     }
 
-    fun createEndpointPinDrawable(context: Context, isStart: Boolean): Drawable {
+    fun createEndpointPinDrawable(
+        context: Context,
+        isStart: Boolean,
+        startColor: Int = DEFAULT_MINT,
+        finishColor: Int = DEFAULT_DANGER
+    ): Drawable {
         val widthPx = dpToPx(context, 36f)
         val heightPx = dpToPx(context, 44f)
         val bmp = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
@@ -122,11 +142,7 @@ object MapMarkerIcons {
         val cy = widthPx / 2f
         val radius = widthPx * 0.42f
 
-        val fillColor = if (isStart) {
-            Color.parseColor("#10B981") // Emerald green for Start
-        } else {
-            Color.parseColor("#EF4444") // Crimson red for Finish
-        }
+        val fillColor = if (isStart) startColor else finishColor
 
         // Pointer tip
         val pointerPath = Path().apply {

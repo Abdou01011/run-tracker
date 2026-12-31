@@ -13,7 +13,6 @@ import android.location.GnssStatus
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
-import android.location.LocationRequest
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -23,12 +22,22 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
+import com.google.android.gms.location.FusedLocationProviderClient
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest as FusedLocationRequest
+import com.google.android.gms.location.LocationResult
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
 import com.personal.runtracker.MainActivity
 import com.personal.runtracker.R
 import com.personal.runtracker.RunTrackerApp
+import com.personal.runtracker.model.RunEvent
 import com.personal.runtracker.model.RunStatus
 import com.personal.runtracker.model.RunUiState
 import com.personal.runtracker.model.TrackPoint
+import com.personal.runtracker.settings.SettingsStore
 import com.personal.runtracker.tracking.GeoMath
 import com.personal.runtracker.tracking.RunSessionManager
 import kotlinx.coroutines.Job
@@ -36,13 +45,20 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.round
 
 class RunTrackingService : LifecycleService() {
 
     private lateinit var locationManager: LocationManager
     private lateinit var notificationManager: NotificationManager
     private lateinit var sessionManager: RunSessionManager
+    private lateinit var settingsStore: SettingsStore
+    private lateinit var announcer: RunAnnouncer
     private var wakeLock: PowerManager.WakeLock? = null
+
+    private var fusedClient: FusedLocationProviderClient? = null
+    private var usingFused = false
+    private var isListeningFused = false
 
     private var tickerJob: Job? = null
     private var isListeningGps = false
@@ -50,8 +66,19 @@ class RunTrackingService : LifecycleService() {
     private var isListeningGnss = false
     private var isInForeground = false
 
+    private val fusedCallback = object : LocationCallback() {
+        override fun onLocationResult(result: LocationResult) {
+            val location = result.locations.lastOrNull() ?: return
+            sessionManager.onLocationUpdate(
+                point = location.toTrackPoint(),
+                isHighAccuracyGps = true
+            )
+        }
+    }
+
     private val gpsListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
+            if (usingFused) return
             sessionManager.onLocationUpdate(
                 point = location.toTrackPoint(),
                 isHighAccuracyGps = true
@@ -101,21 +128,39 @@ class RunTrackingService : LifecycleService() {
         super.onCreate()
         locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        sessionManager = (application as RunTrackerApp).sessionManager
+        val app = application as RunTrackerApp
+        sessionManager = app.sessionManager
+        settingsStore = app.settingsStore
+        announcer = RunAnnouncer(this)
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = powerManager.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
-            "RunTracker:TrackingWakeLock"
+            "StravaAlternative:TrackingWakeLock"
         ).apply {
             setReferenceCounted(false)
         }
         createNotificationChannel()
+        setupFusedLocation()
 
         lifecycleScope.launch {
             sessionManager.uiState.collectLatest { state ->
                 if (isInForeground) {
                     notificationManager.notify(NOTIFICATION_ID, buildNotification(state))
                 }
+            }
+        }
+        lifecycleScope.launch {
+            sessionManager.events.collect { event -> handleRunEvent(event) }
+        }
+    }
+
+    private fun setupFusedLocation() {
+        runCatching {
+            val availability = GoogleApiAvailability.getInstance()
+                .isGooglePlayServicesAvailable(this)
+            if (availability == ConnectionResult.SUCCESS) {
+                fusedClient = LocationServices.getFusedLocationProviderClient(this)
+                usingFused = true
             }
         }
     }
@@ -198,7 +243,56 @@ class RunTrackingService : LifecycleService() {
         releaseWakeLock()
         stopTicker()
         stopLocationUpdates()
+        announcer.shutdown()
         super.onDestroy()
+    }
+
+    private fun handleRunEvent(event: RunEvent) {
+        if (!settingsStore.settings.value.audioCuesEnabled) return
+        when (event) {
+            is RunEvent.LapCompleted -> {
+                val lap = event.lap
+                announcer.announce(
+                    "Lap ${lap.lapNumber}. " +
+                        "${spokenDistance(lap.distanceMeters)}. " +
+                        "Time ${spokenDuration(lap.durationMs)}. " +
+                        "Average pace ${spokenPace(lap.paceSecondsPerKm)} per kilometer."
+                )
+            }
+            RunEvent.GoalReached -> announcer.announce("Goal reached. Great work.")
+            RunEvent.AutoPaused -> announcer.announce("Auto paused.")
+            RunEvent.AutoResumed -> announcer.announce("Resumed.")
+            is RunEvent.RunFinished -> event.run?.let { run ->
+                announcer.announce(
+                    "Run finished. ${spokenDistance(run.totalDistanceMeters)} " +
+                        "in ${spokenDuration(run.totalDurationMs)}."
+                )
+            }
+        }
+    }
+
+    private fun spokenDistance(meters: Double): String =
+        "${GeoMath.formatDistanceKm(meters)} kilometers"
+
+    private fun spokenDuration(ms: Long): String {
+        val totalSec = (ms / 1000L).coerceAtLeast(0L)
+        val hours = totalSec / 3600L
+        val minutes = (totalSec % 3600L) / 60L
+        val seconds = totalSec % 60L
+        val parts = buildList {
+            if (hours > 0) add("$hours hour${if (hours == 1L) "" else "s"}")
+            if (minutes > 0) add("$minutes minute${if (minutes == 1L) "" else "s"}")
+            if (seconds > 0 || isEmpty()) add("$seconds second${if (seconds == 1L) "" else "s"}")
+        }
+        return parts.joinToString(" ")
+    }
+
+    private fun spokenPace(secPerKm: Double?): String {
+        if (secPerKm == null || !secPerKm.isFinite() || secPerKm <= 0.0) return "unknown"
+        val total = round(secPerKm).toInt()
+        val min = total / 60
+        val sec = total % 60
+        return "$min minute${if (min == 1) "" else "s"} ${sec} second${if (sec == 1) "" else "s"}"
     }
 
     private fun acquireWakeLock() {
@@ -275,39 +369,72 @@ class RunTrackingService : LifecycleService() {
             }
         }
 
-        // Register GPS listener even if provider is currently off so onProviderEnabled fires later.
-        if (!isListeningGps) {
-            runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    val request = LocationRequest.Builder(1000L)
-                        .setQuality(LocationRequest.QUALITY_HIGH_ACCURACY)
-                        .setMinUpdateIntervalMillis(500L)
-                        .setMinUpdateDistanceMeters(0f)
-                        .build()
-                    locationManager.requestLocationUpdates(
-                        LocationManager.GPS_PROVIDER,
-                        request,
-                        mainExecutor,
-                        gpsListener
+        if (usingFused) {
+            if (!isListeningFused) {
+                runCatching {
+                    val request = FusedLocationRequest.Builder(
+                        Priority.PRIORITY_HIGH_ACCURACY,
+                        FUSED_INTERVAL_MS
                     )
-                } else {
+                        .setMinUpdateIntervalMillis(FUSED_MIN_INTERVAL_MS)
+                        .setMinUpdateDistanceMeters(0f)
+                        .setMaxUpdateDelayMillis(0L)
+                        .setWaitForAccurateLocation(false)
+                        .build()
+                    fusedClient?.requestLocationUpdates(request, fusedCallback, Looper.getMainLooper())
+                    isListeningFused = true
+                }
+            }
+        } else {
+            // Fallback: raw GPS + network providers when Play Services is unavailable.
+            if (!isListeningGps) {
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val request = android.location.LocationRequest.Builder(GPS_INTERVAL_MS)
+                            .setQuality(android.location.LocationRequest.QUALITY_HIGH_ACCURACY)
+                            .setMinUpdateIntervalMillis(GPS_MIN_INTERVAL_MS)
+                            .setMinUpdateDistanceMeters(0f)
+                            .setMaxUpdateDelayMillis(0L)
+                            .build()
+                        locationManager.requestLocationUpdates(
+                            LocationManager.GPS_PROVIDER,
+                            request,
+                            ContextCompat.getMainExecutor(this),
+                            gpsListener
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        locationManager.requestLocationUpdates(
+                            LocationManager.GPS_PROVIDER,
+                            GPS_INTERVAL_MS,
+                            0f,
+                            gpsListener,
+                            Looper.getMainLooper()
+                        )
+                    }
+                    isListeningGps = true
+                }
+            }
+
+            if (!isListeningNetwork && locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                runCatching {
                     @Suppress("DEPRECATION")
                     locationManager.requestLocationUpdates(
-                        LocationManager.GPS_PROVIDER,
-                        1000L,
-                        0f,
-                        gpsListener,
+                        LocationManager.NETWORK_PROVIDER,
+                        5000L,
+                        10f,
+                        networkListener,
                         Looper.getMainLooper()
                     )
+                    isListeningNetwork = true
                 }
-                isListeningGps = true
             }
         }
 
         if (!isListeningGnss && hasFineLocationPermission()) {
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    locationManager.registerGnssStatusCallback(mainExecutor, gnssStatusCallback)
+                    locationManager.registerGnssStatusCallback(ContextCompat.getMainExecutor(this), gnssStatusCallback)
                 } else {
                     @Suppress("DEPRECATION")
                     locationManager.registerGnssStatusCallback(
@@ -318,23 +445,13 @@ class RunTrackingService : LifecycleService() {
                 isListeningGnss = true
             }
         }
-
-        if (!isListeningNetwork && locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-            runCatching {
-                @Suppress("DEPRECATION")
-                locationManager.requestLocationUpdates(
-                    LocationManager.NETWORK_PROVIDER,
-                    5000L,
-                    10f,
-                    networkListener,
-                    Looper.getMainLooper()
-                )
-                isListeningNetwork = true
-            }
-        }
     }
 
     private fun stopLocationUpdates() {
+        if (isListeningFused) {
+            runCatching { fusedClient?.removeLocationUpdates(fusedCallback) }
+            isListeningFused = false
+        }
         if (isListeningGps) {
             runCatching { locationManager.removeUpdates(gpsListener) }
             isListeningGps = false
@@ -423,12 +540,16 @@ class RunTrackingService : LifecycleService() {
             state.rollingPaceSecondsPerKm ?: state.currentLapAveragePaceSecondsPerKm
         )
 
-        val statusPrefix = if (state.status == RunStatus.PAUSED) "Paused" else "Lap ${state.currentLapNumber}"
+        val statusPrefix = when {
+            state.status == RunStatus.PAUSED && state.autoPaused -> "Auto-paused"
+            state.status == RunStatus.PAUSED -> "Paused"
+            else -> "Lap ${state.currentLapNumber}"
+        }
         val contentText = "$totalDist km • $totalTime • Pace $lapPace /km"
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_mylocation)
-            .setContentTitle("RunTracker — $statusPrefix")
+            .setContentTitle("StravaAlternative — $statusPrefix")
             .setContentText(contentText)
             .setContentIntent(openAppIntent)
             .setOngoing(true)
@@ -453,6 +574,10 @@ class RunTrackingService : LifecycleService() {
         private const val CHANNEL_ID = "run_tracking_channel"
         private const val NOTIFICATION_ID = 1001
         private const val WAKELOCK_MAX_DURATION_MS = 6L * 60L * 60L * 1000L
+        private const val FUSED_INTERVAL_MS = 1000L
+        private const val FUSED_MIN_INTERVAL_MS = 500L
+        private const val GPS_INTERVAL_MS = 1000L
+        private const val GPS_MIN_INTERVAL_MS = 500L
 
         const val ACTION_START_PREVIEW = "com.personal.runtracker.action.START_PREVIEW"
         const val ACTION_STOP_PREVIEW = "com.personal.runtracker.action.STOP_PREVIEW"

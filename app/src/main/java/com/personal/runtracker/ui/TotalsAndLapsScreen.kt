@@ -2,6 +2,7 @@ package com.personal.runtracker.ui
 
 import android.content.ClipData
 import android.content.Intent
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -287,25 +288,46 @@ fun TotalsAndLapsScreen(
                         onInspectOnMap = { onInspectRunOnMap(run) },
                         onShareGpx = {
                             scope.launch {
-                                val gpxFile = withContext(Dispatchers.IO) {
-                                    RunHistoryStore.writeGpxToCache(context.cacheDir, run)
-                                }
-                                val uri = FileProvider.getUriForFile(
-                                    context,
-                                    "${context.packageName}.fileprovider",
-                                    gpxFile
-                                )
-                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "application/gpx+xml"
-                                    putExtra(
-                                        Intent.EXTRA_SUBJECT,
-                                        "StravaAlternative GPX (${GeoMath.formatDistanceKm(run.totalDistanceMeters)} km)"
+                                val shareIntent = runCatching {
+                                    val gpxFile = withContext(Dispatchers.IO) {
+                                        RunHistoryStore.writeGpxToCache(context.cacheDir, run)
+                                    }
+                                    val uri = FileProvider.getUriForFile(
+                                        context,
+                                        "${context.packageName}.fileprovider",
+                                        gpxFile
                                     )
-                                    putExtra(Intent.EXTRA_STREAM, uri)
-                                    clipData = ClipData.newRawUri("GPX", uri)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    Intent(Intent.ACTION_SEND).apply {
+                                        type = "application/gpx+xml"
+                                        putExtra(
+                                            Intent.EXTRA_SUBJECT,
+                                            "StravaAlternative GPX (${GeoMath.formatDistanceKm(run.totalDistanceMeters)} km)"
+                                        )
+                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                        clipData = ClipData.newRawUri("GPX", uri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                }.getOrNull()
+                                if (shareIntent == null) {
+                                    Toast.makeText(
+                                        context,
+                                        "Couldn't export GPX file",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } else {
+                                    val launched = runCatching {
+                                        context.startActivity(
+                                            Intent.createChooser(shareIntent, "Share Run GPX")
+                                        )
+                                    }.isSuccess
+                                    if (!launched) {
+                                        Toast.makeText(
+                                            context,
+                                            "No app available to share GPX",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
                                 }
-                                context.startActivity(Intent.createChooser(shareIntent, "Share Run GPX"))
                             }
                         },
                         onDelete = { pendingDeleteRun = run }

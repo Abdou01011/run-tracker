@@ -19,8 +19,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.DirectionsRun
 import androidx.compose.material.icons.rounded.Assessment
-import androidx.compose.material.icons.rounded.DirectionsRun
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -44,6 +44,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.personal.runtracker.location.RunTrackingService
+import com.personal.runtracker.model.RunStatus
 import com.personal.runtracker.model.SavedRun
 import com.personal.runtracker.ui.MapScreen
 import com.personal.runtracker.ui.SettingsScreen
@@ -112,19 +113,32 @@ class MainActivity : ComponentActivity() {
                     permissionLauncher.launch(perms)
                 }
 
-                // Refresh permission & battery-optimization state when returning from Settings
+                // Refresh permission/battery state and manage the preview location service
+                // around the visible lifecycle. Active runs keep the foreground service alive.
                 DisposableEffect(lifecycleOwner) {
                     val observer = LifecycleEventObserver { _, event ->
-                        if (event == Lifecycle.Event.ON_RESUME) {
-                            val granted = checkLocationPermission()
-                            if (granted && !hasLocationPermission) {
-                                RunTrackingService.sendAction(
-                                    this@MainActivity,
-                                    RunTrackingService.ACTION_START_PREVIEW
-                                )
+                        when (event) {
+                            Lifecycle.Event.ON_RESUME -> {
+                                val granted = checkLocationPermission()
+                                hasLocationPermission = granted
+                                isIgnoringBatteryOptimizations = checkIgnoringBatteryOptimizations()
+                                if (granted) {
+                                    RunTrackingService.sendAction(
+                                        this@MainActivity,
+                                        RunTrackingService.ACTION_START_PREVIEW
+                                    )
+                                }
                             }
-                            hasLocationPermission = granted
-                            isIgnoringBatteryOptimizations = checkIgnoringBatteryOptimizations()
+                            Lifecycle.Event.ON_STOP -> {
+                                val status = sessionManager.uiState.value.status
+                                if (status != RunStatus.RECORDING && status != RunStatus.PAUSED) {
+                                    RunTrackingService.sendAction(
+                                        this@MainActivity,
+                                        RunTrackingService.ACTION_STOP_PREVIEW
+                                    )
+                                }
+                            }
+                            else -> Unit
                         }
                     }
                     lifecycleOwner.lifecycle.addObserver(observer)
@@ -134,24 +148,8 @@ class MainActivity : ComponentActivity() {
                 }
 
                 LaunchedEffect(Unit) {
-                    if (hasLocationPermission) {
-                        RunTrackingService.sendAction(
-                            this@MainActivity,
-                            RunTrackingService.ACTION_START_PREVIEW
-                        )
-                    } else {
+                    if (!hasLocationPermission) {
                         requestNeededPermissions()
-                    }
-                }
-
-                DisposableEffect(Unit) {
-                    onDispose {
-                        if (isFinishing) {
-                            RunTrackingService.sendAction(
-                                this@MainActivity,
-                                RunTrackingService.ACTION_STOP_PREVIEW
-                            )
-                        }
                     }
                 }
 
@@ -174,7 +172,7 @@ class MainActivity : ComponentActivity() {
                             NavigationBarItem(
                                 selected = currentWindow == AppWindow.RUN,
                                 onClick = { currentWindow = AppWindow.RUN },
-                                icon = { Icon(Icons.Rounded.DirectionsRun, contentDescription = null) },
+                                icon = { Icon(Icons.AutoMirrored.Rounded.DirectionsRun, contentDescription = null) },
                                 label = { Text("RUN") },
                                 colors = navItemColors(palette)
                             )
@@ -249,7 +247,22 @@ class MainActivity : ComponentActivity() {
                                 )
                             },
                             onResetRun = {
-                                sessionManager.resetToIdle()
+                                val status = sessionManager.uiState.value.status
+                                if (status == RunStatus.RECORDING || status == RunStatus.PAUSED) {
+                                    // Discard the active run and release GPS/wake-lock state.
+                                    RunTrackingService.sendAction(
+                                        this@MainActivity,
+                                        RunTrackingService.ACTION_DISCARD_RUN
+                                    )
+                                } else {
+                                    sessionManager.resetToIdle()
+                                    if (checkLocationPermission()) {
+                                        RunTrackingService.sendAction(
+                                            this@MainActivity,
+                                            RunTrackingService.ACTION_START_PREVIEW
+                                        )
+                                    }
+                                }
                             },
                             onClearInspectedRun = {
                                 inspectedRun = null

@@ -1,5 +1,6 @@
 package com.personal.runtracker.tracking
 
+import com.personal.runtracker.data.RunHistoryStore
 import com.personal.runtracker.model.GoalType
 import com.personal.runtracker.model.RunEvent
 import com.personal.runtracker.model.RunStatus
@@ -12,9 +13,15 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
 
 class RunSessionFeaturesTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     private class FakeClock {
         var wallMs = 1_000_000L
@@ -36,7 +43,7 @@ class RunSessionFeaturesTest {
     private fun fix(
         clock: FakeClock,
         lat: Double,
-        speed: Float = 3.3f,
+        speed: Float? = 3.3f,
         accuracy: Float = 4f
     ) = TrackPoint(
         latitude = lat,
@@ -141,6 +148,85 @@ class RunSessionFeaturesTest {
         assertEquals(RunStatus.RECORDING, resumed.status)
         assertFalse(resumed.autoPaused)
         assertTrue(resumed.routePoints.last().segmentIndex >= 1)
+    }
+
+    @Test
+    fun autoPauseAndResume_workWhenFixesHaveNoReportedSpeed() {
+        val clock = FakeClock()
+        val settings = AppSettings(autoPauseEnabled = true, countdownEnabled = false)
+        val m = manager(clock, settings)
+
+        m.startRun()
+        var lat = 36.75
+        for (i in 1..5) {
+            clock.advance(1000L)
+            lat += 0.000030
+            m.onLocationUpdate(fix(clock, lat, speed = null))
+        }
+        assertTrue(m.uiState.value.totalDistanceMeters > 5.0)
+        assertEquals(RunStatus.RECORDING, m.uiState.value.status)
+
+        // Standing still with no speed field: displacement fallback yields 0 m/s.
+        for (i in 1..10) {
+            clock.advance(1000L)
+            m.onLocationUpdate(fix(clock, lat, speed = null))
+        }
+        assertEquals(RunStatus.PAUSED, m.uiState.value.status)
+        assertTrue(m.uiState.value.autoPaused)
+
+        // Moving again without speed field: displacement fallback drives auto-resume.
+        for (i in 1..4) {
+            clock.advance(1000L)
+            lat += 0.000030
+            m.onLocationUpdate(fix(clock, lat, speed = null))
+        }
+        assertEquals(RunStatus.RECORDING, m.uiState.value.status)
+        assertFalse(m.uiState.value.autoPaused)
+    }
+
+    @Test
+    fun restoreActiveRunIfPresent_restoresSynchronouslyAsPaused() {
+        val clock = FakeClock()
+        val store = RunHistoryStore(File(tempFolder.root, "run_history.json"))
+        val settings = AppSettings(autoPauseEnabled = false, countdownEnabled = false)
+        val m = RunSessionManager(
+            historyStore = store,
+            nowMs = { clock.wallMs },
+            elapsedRealtimeMs = { clock.monoMs },
+            settingsProvider = { settings }
+        )
+
+        m.startRun()
+        var lat = 36.75
+        for (i in 1..6) {
+            clock.advance(1000L)
+            lat += 0.000030
+            m.onLocationUpdate(fix(clock, lat))
+        }
+        m.pauseRun()
+        val expectedDistance = m.uiState.value.totalDistanceMeters
+        assertTrue(expectedDistance > 5.0)
+
+        val deadline = System.currentTimeMillis() + 5_000L
+        var persistedDistance = 0.0
+        while (System.currentTimeMillis() < deadline) {
+            persistedDistance = store.loadActiveSnapshot()?.totalDistanceMeters ?: 0.0
+            if (kotlin.math.abs(persistedDistance - expectedDistance) < 1e-6) break
+            Thread.sleep(10L)
+        }
+        assertEquals("Active snapshot was not written", expectedDistance, persistedDistance, 1e-6)
+
+        val restored = RunSessionManager(
+            historyStore = store,
+            nowMs = { clock.wallMs },
+            elapsedRealtimeMs = { clock.monoMs },
+            settingsProvider = { settings }
+        )
+        restored.restoreActiveRunIfPresent()
+        // No awaiting/polling: restore must be complete when the call returns.
+        assertEquals(RunStatus.PAUSED, restored.uiState.value.status)
+        assertEquals(expectedDistance, restored.uiState.value.totalDistanceMeters, 1e-6)
+        assertEquals(m.uiState.value.routePoints.size, restored.uiState.value.routePoints.size)
     }
 
     @Test

@@ -11,6 +11,7 @@ import com.personal.runtracker.model.TrackPoint
 import com.personal.runtracker.settings.AppSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,7 +38,9 @@ class RunSessionManager(
     private val settingsProvider: () -> AppSettings = { AppSettings() }
 ) {
     private val lock = Any()
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Single-lane IO so snapshot writes, history saves and clears are applied in launch order.
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private val ioMutex = Mutex()
     private val trackFilter = GpsTrackFilter()
     private val rollingWindow = ArrayDeque<Pair<TrackPoint, Double>>() // (point, cumulativeDistMeters)
@@ -53,6 +56,7 @@ class RunSessionManager(
 
     private var stationarySinceMonoMs: Long? = null
     private var movingSinceMonoMs: Long? = null
+    private var lastRawFix: TrackPoint? = null
 
     private val _uiState = MutableStateFlow(RunUiState())
     val uiState: StateFlow<RunUiState> = _uiState.asStateFlow()
@@ -63,7 +67,9 @@ class RunSessionManager(
     init {
         if (historyStore != null) {
             ioScope.launch {
-                val runs = ioMutex.withLock { historyStore.loadAll() }
+                val runs = runCatching {
+                    ioMutex.withLock { historyStore.loadAll() }
+                }.getOrNull() ?: return@launch
                 synchronized(lock) {
                     _uiState.value = _uiState.value.copy(savedRuns = runs)
                 }
@@ -75,54 +81,59 @@ class RunSessionManager(
         _events.tryEmit(event)
     }
 
+    /**
+     * Loads the persisted active run synchronously. Application.onCreate calls this before any
+     * Activity or Service starts, so a sticky service restart always sees the restored status.
+     */
     fun restoreActiveRunIfPresent() {
         val store = historyStore ?: return
-        ioScope.launch {
-            val snapshot = ioMutex.withLock { store.loadActiveSnapshot() } ?: return@launch
-            synchronized(lock) {
-                if (_uiState.value.status != RunStatus.IDLE) return@synchronized
-                if (snapshot.status != RunStatus.RECORDING && snapshot.status != RunStatus.PAUSED) {
-                    return@synchronized
-                }
-                trackFilter.reset()
-                rollingWindow.clear()
-                runStartWallMs = snapshot.runStartWallMs
-                currentLapStartWallMs = snapshot.currentLapStartWallMs
-                accumulatedTotalBeforeActiveMs = snapshot.accumulatedTotalMs
-                accumulatedLapBeforeActiveMs = snapshot.accumulatedLapMs
-                currentSegmentIndex = snapshot.currentSegmentIndex
-                activeSegmentStartRealtimeMs = elapsedRealtimeMs()
-                stationarySinceMonoMs = null
-                movingSinceMonoMs = null
-
-                // Always restore as PAUSED so dead-process downtime isn't counted as running.
-                _uiState.value = _uiState.value.copy(
-                    status = RunStatus.PAUSED,
-                    routePoints = snapshot.routePoints,
-                    startPoint = snapshot.startPoint,
-                    finishPoint = null,
-                    currentLapNumber = snapshot.currentLapNumber,
-                    lapDistanceMeters = snapshot.lapDistanceMeters,
-                    lapElapsedMs = snapshot.accumulatedLapMs,
-                    lapElevationGainMeters = snapshot.lapElevationGainMeters,
-                    rollingPaceSecondsPerKm = null,
-                    rollingSpeedMps = null,
-                    totalDistanceMeters = snapshot.totalDistanceMeters,
-                    totalElapsedMs = snapshot.accumulatedTotalMs,
-                    totalElevationGainMeters = snapshot.totalElevationGainMeters,
-                    completedLaps = snapshot.completedLaps,
-                    goal = snapshot.goal,
-                    goalReached = snapshot.goalReached,
-                    autoPaused = false
-                )
+        val snapshot = runCatching { store.loadActiveSnapshot() }.getOrNull() ?: return
+        synchronized(lock) {
+            if (_uiState.value.status != RunStatus.IDLE) return
+            if (snapshot.status != RunStatus.RECORDING && snapshot.status != RunStatus.PAUSED) {
+                return
             }
+            trackFilter.reset()
+            rollingWindow.clear()
+            runStartWallMs = snapshot.runStartWallMs
+            currentLapStartWallMs = snapshot.currentLapStartWallMs
+            accumulatedTotalBeforeActiveMs = snapshot.accumulatedTotalMs
+            accumulatedLapBeforeActiveMs = snapshot.accumulatedLapMs
+            currentSegmentIndex = snapshot.currentSegmentIndex
+            activeSegmentStartRealtimeMs = elapsedRealtimeMs()
+            stationarySinceMonoMs = null
+            movingSinceMonoMs = null
+            lastRawFix = null
+
+            // Always restore as PAUSED so dead-process downtime isn't counted as running.
+            _uiState.value = _uiState.value.copy(
+                status = RunStatus.PAUSED,
+                routePoints = snapshot.routePoints,
+                startPoint = snapshot.startPoint,
+                finishPoint = null,
+                currentLapNumber = snapshot.currentLapNumber,
+                lapDistanceMeters = snapshot.lapDistanceMeters,
+                lapElapsedMs = snapshot.accumulatedLapMs,
+                lapElevationGainMeters = snapshot.lapElevationGainMeters,
+                rollingPaceSecondsPerKm = null,
+                rollingSpeedMps = null,
+                totalDistanceMeters = snapshot.totalDistanceMeters,
+                totalElapsedMs = snapshot.accumulatedTotalMs,
+                totalElevationGainMeters = snapshot.totalElevationGainMeters,
+                completedLaps = snapshot.completedLaps,
+                goal = snapshot.goal,
+                goalReached = snapshot.goalReached,
+                autoPaused = false
+            )
         }
     }
 
     fun loadHistory() {
         val store = historyStore ?: return
         ioScope.launch {
-            val runs = ioMutex.withLock { store.loadAll() }
+            val runs = runCatching {
+                ioMutex.withLock { store.loadAll() }
+            }.getOrNull() ?: return@launch
             synchronized(lock) {
                 _uiState.value = _uiState.value.copy(savedRuns = runs)
             }
@@ -137,16 +148,31 @@ class RunSessionManager(
             )
         }
         ioScope.launch {
-            val updated = ioMutex.withLock { store.deleteRun(id) }
-            synchronized(lock) {
-                _uiState.value = _uiState.value.copy(savedRuns = updated)
+            val deleted = runCatching {
+                ioMutex.withLock { store.deleteRun(id) }
+            }
+            if (deleted.isSuccess) {
+                synchronized(lock) {
+                    _uiState.value = _uiState.value.copy(savedRuns = deleted.getOrDefault(emptyList()))
+                }
+            } else {
+                // Restore the UI list from disk so a failed delete does not look successful.
+                val runs = runCatching {
+                    ioMutex.withLock { store.loadAll() }
+                }.getOrNull() ?: return@launch
+                synchronized(lock) {
+                    _uiState.value = _uiState.value.copy(savedRuns = runs)
+                }
             }
         }
     }
 
     fun startRun() {
-        val snapshot: ActiveRunSnapshot
-        synchronized(lock) {
+        val snapshot: ActiveRunSnapshot = synchronized(lock) {
+            val currentStatus = _uiState.value.status
+            if (currentStatus == RunStatus.RECORDING || currentStatus == RunStatus.PAUSED) {
+                return
+            }
             val settings = settingsProvider()
             val nowWall = nowMs()
             val nowMono = elapsedRealtimeMs()
@@ -162,14 +188,18 @@ class RunSessionManager(
             accumulatedLapBeforeActiveMs = 0L
             stationarySinceMonoMs = null
             movingSinceMonoMs = null
+            lastRawFix = null
 
             val currentLoc = _uiState.value.currentLocation
-            val canSeedStart = currentLoc != null && currentLoc.accuracyMeters <= 25f
+            val canSeedStart = currentLoc != null &&
+                currentLoc.accuracyMeters <= 25f &&
+                locationAgeMs(currentLoc, nowWall, nowMono) <= START_SEED_MAX_AGE_MS
             val seededPoint = if (canSeedStart) {
                 currentLoc!!.copy(lapNumber = 1, segmentIndex = 0)
             } else {
                 null
             }
+            lastRawFix = seededPoint
             val initialRoute = if (seededPoint != null) {
                 // Keep the GNSS fix's own timestamps so the next fix is never rejected as stale.
                 trackFilter.process(seededPoint)
@@ -198,7 +228,7 @@ class RunSessionManager(
                 goalReached = false,
                 autoPaused = false
             )
-            snapshot = buildSnapshotLocked(_uiState.value, 0L, 0L)
+            buildSnapshotLocked(_uiState.value, 0L, 0L)
         }
         persistActiveSnapshot(snapshot)
     }
@@ -386,13 +416,17 @@ class RunSessionManager(
 
         val store = historyStore ?: return
         ioScope.launch {
-            ioMutex.withLock {
-                store.clearActiveSnapshot()
-                if (runToPersist != null) {
-                    val saved = store.saveRun(runToPersist)
-                    synchronized(lock) {
-                        _uiState.value = _uiState.value.copy(savedRuns = saved)
+            runCatching {
+                ioMutex.withLock {
+                    // Persist first: if saving fails, keep the active snapshot so the run can
+                    // still be recovered instead of being silently lost.
+                    if (runToPersist != null) {
+                        val saved = store.saveRun(runToPersist)
+                        synchronized(lock) {
+                            _uiState.value = _uiState.value.copy(savedRuns = saved)
+                        }
                     }
+                    store.clearActiveSnapshot()
                 }
             }
         }
@@ -408,6 +442,7 @@ class RunSessionManager(
             lastSnapshotSaveRealtimeMs = 0L
             stationarySinceMonoMs = null
             movingSinceMonoMs = null
+            lastRawFix = null
             val cur = _uiState.value
             _uiState.value = cur.copy(
                 status = RunStatus.IDLE,
@@ -431,7 +466,9 @@ class RunSessionManager(
         }
         val store = historyStore ?: return
         ioScope.launch {
-            ioMutex.withLock { store.clearActiveSnapshot() }
+            runCatching {
+                ioMutex.withLock { store.clearActiveSnapshot() }
+            }
         }
     }
 
@@ -483,9 +520,7 @@ class RunSessionManager(
                 periodicSnapshot = buildSnapshotLocked(updated, totalMs, lapMs)
             }
         }
-        if (periodicSnapshot != null) {
-            persistActiveSnapshot(periodicSnapshot!!)
-        }
+        periodicSnapshot?.let { persistActiveSnapshot(it) }
     }
 
     /**
@@ -496,6 +531,12 @@ class RunSessionManager(
         var snapshotToPersist: ActiveRunSnapshot? = null
         synchronized(lock) {
             val settings = settingsProvider()
+            // Raw-to-raw displacement baseline. Kept separate from currentLocation because the
+            // map marker switches between filtered and raw points, which would fabricate motion.
+            val previousRawFix = lastRawFix
+            if (isHighAccuracyGps) {
+                lastRawFix = point
+            }
             var state = _uiState.value
             if (isHighAccuracyGps || !state.hasGpsLock) {
                 state = state.copy(
@@ -511,7 +552,9 @@ class RunSessionManager(
                 settings.autoPauseEnabled && isHighAccuracyGps
             ) {
                 val nowMono = elapsedRealtimeMs()
-                val speed = point.speedMps ?: 0f
+                val speed = point.speedMps
+                    ?: fallbackSpeedMps(previousRawFix, point)
+                    ?: 0f
                 if (speed >= AUTO_RESUME_SPEED_MPS) {
                     val since = movingSinceMonoMs ?: nowMono.also { movingSinceMonoMs = it }
                     if (nowMono - since >= AUTO_RESUME_CONFIRM_MS) {
@@ -538,8 +581,14 @@ class RunSessionManager(
                 segmentIndex = currentSegmentIndex
             )
             val filtered = trackFilter.process(taggedRaw)
-            if (!filtered.accepted) return@synchronized
+            val unusableFix = !filtered.accepted && (
+                filtered.rejectionReason == "stale_timestamp" ||
+                    filtered.rejectionReason == "non_finite_coords"
+                )
+            if (unusableFix) return@synchronized
 
+            // A rejected outlier must not contribute distance, but auto-pause still needs to
+            // observe the raw fix, otherwise standing still can prevent the pause from arming.
             val acceptedPt = filtered.filteredPoint?.copy(
                 lapNumber = state.currentLapNumber,
                 segmentIndex = currentSegmentIndex
@@ -598,7 +647,13 @@ class RunSessionManager(
             // the fix as stationary deadband (filteredPoint == null), otherwise a standing runner
             // would never arm the pause timer.
             if (settings.autoPauseEnabled) {
-                val speed = acceptedPt?.speedMps ?: point.speedMps ?: 0f
+                // Prefer the GNSS speed, then raw-fix displacement (so a stopped runner is
+                // detected even when the Kalman velocity estimate is still decaying or the fix
+                // was rejected as an outlier), then the filtered point's speed as a last resort.
+                val speed = point.speedMps
+                    ?: fallbackSpeedMps(previousRawFix, point)
+                    ?: acceptedPt?.speedMps
+                    ?: 0f
                 if (speed < AUTO_PAUSE_SPEED_MPS) {
                     val since = stationarySinceMonoMs ?: nowMono.also { stationarySinceMonoMs = it }
                     if (nowMono - since >= AUTO_PAUSE_STATIONARY_MS) {
@@ -623,9 +678,29 @@ class RunSessionManager(
                 if (snap != null) snapshotToPersist = snap
             }
         }
-        if (snapshotToPersist != null) {
-            persistActiveSnapshot(snapshotToPersist!!)
-        }
+        snapshotToPersist?.let { persistActiveSnapshot(it) }
+    }
+
+    /** Fallback when a GNSS fix carries no speed: derive it from the previous fix. */
+    private fun fallbackSpeedMps(previous: TrackPoint?, current: TrackPoint): Float? {
+        if (previous == null) return null
+        val dtMs = pointSpanMs(previous, current)
+        if (dtMs <= 0L || dtMs > 5_000L) return null
+        val distance = GeoMath.distanceMeters(
+            previous.latitude,
+            previous.longitude,
+            current.latitude,
+            current.longitude
+        )
+        return (distance / (dtMs / 1000.0)).toFloat()
+    }
+
+    /** Age of a fix, preferring the monotonic clock and falling back to wall time. */
+    private fun locationAgeMs(loc: TrackPoint, nowWallMs: Long, nowMonoMs: Long): Long {
+        val locMonoMs = loc.elapsedRealtimeNanos?.takeIf { it > 0L }?.div(1_000_000L)
+        val monoAge = locMonoMs?.let { nowMonoMs - it }
+        val age = if (monoAge != null && monoAge >= 0L) monoAge else nowWallMs - loc.timestampMs
+        return age.coerceAtLeast(0L)
     }
 
     private fun computeBlendedRollingPace(latestPoint: TrackPoint): Double? {
@@ -694,7 +769,9 @@ class RunSessionManager(
     private fun persistActiveSnapshot(snapshot: ActiveRunSnapshot) {
         val store = historyStore ?: return
         ioScope.launch {
-            ioMutex.withLock { store.saveActiveSnapshot(snapshot) }
+            runCatching {
+                ioMutex.withLock { store.saveActiveSnapshot(snapshot) }
+            }
         }
     }
 
@@ -703,5 +780,6 @@ class RunSessionManager(
         const val AUTO_RESUME_SPEED_MPS = 0.9f
         const val AUTO_PAUSE_STATIONARY_MS = 8_000L
         const val AUTO_RESUME_CONFIRM_MS = 3_000L
+        private const val START_SEED_MAX_AGE_MS = 10_000L
     }
 }

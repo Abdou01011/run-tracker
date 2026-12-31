@@ -1,6 +1,7 @@
 package com.personal.runtracker.location
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -65,13 +66,15 @@ class RunTrackingService : LifecycleService() {
     private var isListeningNetwork = false
     private var isListeningGnss = false
     private var isInForeground = false
+    private var actionGeneration = 0
 
     private val fusedCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
             val location = result.locations.lastOrNull() ?: return
+            val point = location.toTrackPoint()
             sessionManager.onLocationUpdate(
-                point = location.toTrackPoint(),
-                isHighAccuracyGps = true
+                point = point,
+                isHighAccuracyGps = point.accuracyMeters <= MAX_TRACK_ACCURACY_METERS
             )
         }
     }
@@ -79,9 +82,10 @@ class RunTrackingService : LifecycleService() {
     private val gpsListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
             if (usingFused) return
+            val point = location.toTrackPoint()
             sessionManager.onLocationUpdate(
-                point = location.toTrackPoint(),
-                isHighAccuracyGps = true
+                point = point,
+                isHighAccuracyGps = point.accuracyMeters <= MAX_TRACK_ACCURACY_METERS
             )
         }
 
@@ -167,27 +171,42 @@ class RunTrackingService : LifecycleService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
-        if (intent?.action == null) {
-            // Sticky restart after process death: restore listening/foreground state.
-            startLocationUpdates()
+        actionGeneration += 1
+        val generation = actionGeneration
+        val action = intent?.action
+        if (action == null) {
+            // Sticky restart after process death: resume only if an active run was restored.
             val state = sessionManager.uiState.value
-            if (state.status == RunStatus.RECORDING || state.status == RunStatus.PAUSED) {
-                if (ensureForeground()) {
-                    if (state.status == RunStatus.RECORDING) {
-                        acquireWakeLock()
-                        startTicker()
-                    }
-                }
+            if (!isRunActive(state.status)) {
+                shutdownService()
+                return START_NOT_STICKY
+            }
+            if (!ensureForeground()) {
+                shutdownService()
+                return START_NOT_STICKY
+            }
+            startLocationUpdates()
+            if (state.status == RunStatus.RECORDING) {
+                acquireWakeLock()
+                startTicker()
             }
             return START_STICKY
         }
-        when (intent.action) {
+
+        when (action) {
             ACTION_START_PREVIEW -> {
+                if (isRunActive(sessionManager.uiState.value.status)) {
+                    // An active run must keep foreground priority while previewing.
+                    if (!ensureForeground()) {
+                        shutdownService()
+                        return START_NOT_STICKY
+                    }
+                }
                 startLocationUpdates()
             }
             ACTION_START_RUN -> {
                 if (!ensureForeground()) {
-                    stopSelf()
+                    shutdownService()
                     return START_NOT_STICKY
                 }
                 acquireWakeLock()
@@ -196,8 +215,12 @@ class RunTrackingService : LifecycleService() {
                 startTicker()
             }
             ACTION_PAUSE_RUN -> {
+                if (!isRunActive(sessionManager.uiState.value.status)) {
+                    shutdownService()
+                    return START_NOT_STICKY
+                }
                 if (!isInForeground && !ensureForeground()) {
-                    stopSelf()
+                    shutdownService()
                     return START_NOT_STICKY
                 }
                 sessionManager.pauseRun()
@@ -205,8 +228,22 @@ class RunTrackingService : LifecycleService() {
                 stopTicker()
             }
             ACTION_RESUME_RUN -> {
+                if (sessionManager.uiState.value.status != RunStatus.PAUSED) {
+                    val status = sessionManager.uiState.value.status
+                    if (!isRunActive(status)) {
+                        shutdownService()
+                        return START_NOT_STICKY
+                    }
+                    // Started via startForegroundService(): always satisfy the foreground
+                    // contract even if the run was already recording (e.g. duplicate tap).
+                    if (!ensureForeground()) {
+                        shutdownService()
+                        return START_NOT_STICKY
+                    }
+                    return START_STICKY
+                }
                 if (!ensureForeground()) {
-                    stopSelf()
+                    shutdownService()
                     return START_NOT_STICKY
                 }
                 acquireWakeLock()
@@ -215,8 +252,12 @@ class RunTrackingService : LifecycleService() {
                 startTicker()
             }
             ACTION_RECORD_LAP -> {
+                if (!isRunActive(sessionManager.uiState.value.status)) {
+                    shutdownService()
+                    return START_NOT_STICKY
+                }
                 if (!isInForeground && !ensureForeground()) {
-                    stopSelf()
+                    shutdownService()
                     return START_NOT_STICKY
                 }
                 sessionManager.recordLap()
@@ -225,18 +266,51 @@ class RunTrackingService : LifecycleService() {
                 sessionManager.stopRun()
                 releaseWakeLock()
                 stopTicker()
+                stopLocationUpdates()
                 demoteFromForeground()
+                // Keep the service alive briefly so the spoken "run finished" cue is not cut off
+                // by onDestroy. Any newer action bumps the generation and cancels this stop.
+                lifecycleScope.launch {
+                    delay(FINISH_CUE_GRACE_MS)
+                    if (generation == actionGeneration) {
+                        shutdownService()
+                    }
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_DISCARD_RUN -> {
+                sessionManager.resetToIdle()
+                releaseWakeLock()
+                stopTicker()
+                demoteFromForeground()
+                // Keep live location preview running while the Activity is visible.
+                startLocationUpdates()
             }
             ACTION_STOP_PREVIEW -> {
-                val status = sessionManager.uiState.value.status
-                if (status != RunStatus.RECORDING && status != RunStatus.PAUSED) {
-                    releaseWakeLock()
-                    stopLocationUpdates()
-                    stopSelf()
+                if (!isRunActive(sessionManager.uiState.value.status)) {
+                    shutdownService()
+                    return START_NOT_STICKY
+                }
+            }
+            else -> {
+                if (!isRunActive(sessionManager.uiState.value.status)) {
+                    shutdownService()
+                    return START_NOT_STICKY
                 }
             }
         }
-        return START_STICKY
+        return if (isRunActive(sessionManager.uiState.value.status)) START_STICKY else START_NOT_STICKY
+    }
+
+    private fun isRunActive(status: RunStatus): Boolean =
+        status == RunStatus.RECORDING || status == RunStatus.PAUSED
+
+    private fun shutdownService() {
+        releaseWakeLock()
+        stopTicker()
+        stopLocationUpdates()
+        demoteFromForeground()
+        stopSelf()
     }
 
     override fun onDestroy() {
@@ -295,11 +369,13 @@ class RunTrackingService : LifecycleService() {
         return "$min minute${if (min == 1) "" else "s"} ${sec} second${if (sec == 1) "" else "s"}"
     }
 
+    @SuppressLint("WakelockTimeout")
     private fun acquireWakeLock() {
         runCatching {
             val wl = wakeLock ?: return
             if (!wl.isHeld) {
-                wl.acquire(WAKELOCK_MAX_DURATION_MS)
+                // Held only while a run is recording; released on pause, finish, discard and destroy.
+                wl.acquire()
             }
         }
     }
@@ -573,7 +649,8 @@ class RunTrackingService : LifecycleService() {
     companion object {
         private const val CHANNEL_ID = "run_tracking_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val WAKELOCK_MAX_DURATION_MS = 6L * 60L * 60L * 1000L
+        private const val MAX_TRACK_ACCURACY_METERS = 25f
+        private const val FINISH_CUE_GRACE_MS = 5_000L
         private const val FUSED_INTERVAL_MS = 1000L
         private const val FUSED_MIN_INTERVAL_MS = 500L
         private const val GPS_INTERVAL_MS = 1000L
@@ -586,13 +663,16 @@ class RunTrackingService : LifecycleService() {
         const val ACTION_RESUME_RUN = "com.personal.runtracker.action.RESUME_RUN"
         const val ACTION_RECORD_LAP = "com.personal.runtracker.action.RECORD_LAP"
         const val ACTION_STOP_RUN = "com.personal.runtracker.action.STOP_RUN"
+        const val ACTION_DISCARD_RUN = "com.personal.runtracker.action.DISCARD_RUN"
 
         fun sendAction(context: Context, action: String) {
             val intent = Intent(context, RunTrackingService::class.java).setAction(action)
-            if (action == ACTION_START_RUN || action == ACTION_RESUME_RUN) {
-                ContextCompat.startForegroundService(context, intent)
-            } else {
-                context.startService(intent)
+            runCatching {
+                if (action == ACTION_START_RUN || action == ACTION_RESUME_RUN) {
+                    ContextCompat.startForegroundService(context, intent)
+                } else {
+                    context.startService(intent)
+                }
             }
         }
     }

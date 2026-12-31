@@ -17,10 +17,6 @@ A complete, open-source Android run tracker inspired by Strava and Nike Run Club
 - **Background Tracking** - Foreground service with proper lifecycle management
 - **GPX Support** - Export/import runs as GPX files
 
-## 📱 Screenshots
-
-*(Add screenshots here when available)*
-
 ## 📦 Download
 
 Download the latest APK from the [Releases page](https://github.com/Abdou01011/run-tracker/releases).
@@ -54,16 +50,4 @@ cd run-tracker
 
 ## 📄 License
 
-MIT License - see [LICENSE](LICENSE) file
-
-## 🤝 Contributing
-
-1. Fork the repository
-2. Create a feature branch
-3. Commit your changes
-4. Push to the branch
-5. Open a pull request
-
----
-
-*Built with ❤️ for runners who want privacy-first, open-source tracking.*
+This project is licensed under the [MIT License](LICENSE) - see the [LICENSE](LICENSE) file for details.

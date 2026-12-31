@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">RunTracker</string>
+    <string name="notification_channel_name">Run Tracking</string>
+    <string name="notification_channel_description">Shows live GPS run distance, pace, and elapsed time while recording.</string>
+</resources>

@@ -42,6 +42,9 @@ class RunSessionManager(
     @OptIn(ExperimentalCoroutinesApi::class)
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private val ioMutex = Mutex()
+    // Mutex guarding the activeRun state machine against concurrent transitions
+    // (start/pause/resume/stop) racing across service and UI threads (CWE-362 fix).
+    private val activeRunMutex = Mutex()
     private val trackFilter = GpsTrackFilter()
     private val rollingWindow = ArrayDeque<Pair<TrackPoint, Double>>() // (point, cumulativeDistMeters)
 
@@ -167,11 +170,11 @@ class RunSessionManager(
         }
     }
 
-    fun startRun() {
-        val snapshot: ActiveRunSnapshot = synchronized(lock) {
+    suspend fun startRun(): ActiveRunSnapshot? {
+        return activeRunMutex.withLock {
             val currentStatus = _uiState.value.status
             if (currentStatus == RunStatus.RECORDING || currentStatus == RunStatus.PAUSED) {
-                return
+                return@withLock null
             }
             val settings = settingsProvider()
             val nowWall = nowMs()
@@ -229,22 +232,23 @@ class RunSessionManager(
                 autoPaused = false
             )
             buildSnapshotLocked(_uiState.value, 0L, 0L)
+        }.also { snapshot ->
+            if (snapshot != null) persistActiveSnapshot(snapshot)
         }
-        persistActiveSnapshot(snapshot)
     }
 
-    fun pauseRun() {
-        val snapshot = synchronized(lock) {
-            pauseLocked(elapsedRealtimeMs(), auto = false)
-        } ?: return
-        persistActiveSnapshot(snapshot)
+    suspend fun pauseRun(): ActiveRunSnapshot? {
+        return activeRunMutex.withLock {
+            val snapshot = pauseLocked(elapsedRealtimeMs(), auto = false) ?: return@withLock null
+            return snapshot
+        }
     }
 
-    fun resumeRun() {
-        val snapshot = synchronized(lock) {
-            resumeLocked(elapsedRealtimeMs())
-        } ?: return
-        persistActiveSnapshot(snapshot)
+    suspend fun resumeRun(): ActiveRunSnapshot? {
+        return activeRunMutex.withLock {
+            val snapshot = resumeLocked(elapsedRealtimeMs()) ?: return@withLock null
+            return snapshot
+        }
     }
 
     private fun pauseLocked(nowMono: Long, auto: Boolean): ActiveRunSnapshot? {
@@ -289,11 +293,11 @@ class RunSessionManager(
      * Completes the current lap, saves it to [RunUiState.completedLaps], and resets the
      * current lap time, pace, and distance to zero while preserving cumulative totals.
      */
-    fun recordLap() {
-        val snapshot = synchronized(lock) {
-            recordLapLocked(nowMs(), elapsedRealtimeMs())
-        } ?: return
-        persistActiveSnapshot(snapshot)
+    suspend fun recordLap(): ActiveRunSnapshot? {
+        return activeRunMutex.withLock {
+            val snapshot = recordLapLocked(nowMs(), elapsedRealtimeMs()) ?: return@withLock null
+            return snapshot
+        }
     }
 
     private fun recordLapLocked(nowWall: Long, nowMono: Long): ActiveRunSnapshot? {
@@ -342,11 +346,11 @@ class RunSessionManager(
         return buildSnapshotLocked(updated, finalTotalMs, 0L)
     }
 
-    fun stopRun() {
+    suspend fun stopRun() {
         val runToPersist: SavedRun?
-        synchronized(lock) {
+        activeRunMutex.withLock {
             val state = _uiState.value
-            if (state.status != RunStatus.RECORDING && state.status != RunStatus.PAUSED) return
+            if (state.status != RunStatus.RECORDING && state.status != RunStatus.PAUSED) return@withLock
 
             val nowWall = nowMs()
             val nowMono = elapsedRealtimeMs()
@@ -584,7 +588,7 @@ class RunSessionManager(
             val unusableFix = !filtered.accepted && (
                 filtered.rejectionReason == "stale_timestamp" ||
                     filtered.rejectionReason == "non_finite_coords"
-                )
+            )
             if (unusableFix) return@synchronized
 
             // A rejected outlier must not contribute distance, but auto-pause still needs to

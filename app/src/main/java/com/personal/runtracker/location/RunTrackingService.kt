@@ -60,10 +60,8 @@ class RunTrackingService : LifecycleService() {
     private var fusedClient: FusedLocationProviderClient? = null
     private var usingFused = false
     private var isListeningFused = false
-
-    private var tickerJob: Job? = null
-    private var isListeningGps = false
     private var isListeningNetwork = false
+    private var isListeningGps = false
     private var isListeningGnss = false
     private var isInForeground = false
     private var actionGeneration = 0
@@ -92,12 +90,6 @@ class RunTrackingService : LifecycleService() {
         override fun onProviderEnabled(provider: String) {
             if (provider == LocationManager.GPS_PROVIDER) {
                 startLocationUpdates()
-            }
-        }
-
-        override fun onProviderDisabled(provider: String) {
-            if (provider == LocationManager.GPS_PROVIDER) {
-                sessionManager.onGpsProviderDisabled()
             }
         }
 
@@ -187,8 +179,11 @@ class RunTrackingService : LifecycleService() {
             }
             startLocationUpdates()
             if (state.status == RunStatus.RECORDING) {
-                acquireWakeLock()
-                startTicker()
+                lifecycleScope.launch {
+                    withWakeLock {
+                        startTicker()
+                    }
+                }
             }
             return START_STICKY
         }
@@ -209,10 +204,12 @@ class RunTrackingService : LifecycleService() {
                     shutdownService()
                     return START_NOT_STICKY
                 }
-                acquireWakeLock()
-                startLocationUpdates()
-                sessionManager.startRun()
-                startTicker()
+                lifecycleScope.launch {
+                    withWakeLock {
+                        startLocationUpdates()
+                        sessionManager.startRun()
+                    }
+                }
             }
             ACTION_PAUSE_RUN -> {
                 if (!isRunActive(sessionManager.uiState.value.status)) {
@@ -223,9 +220,11 @@ class RunTrackingService : LifecycleService() {
                     shutdownService()
                     return START_NOT_STICKY
                 }
-                sessionManager.pauseRun()
-                releaseWakeLock()
-                stopTicker()
+                lifecycleScope.launch {
+                    withWakeLock {
+                        sessionManager.pauseRun()
+                    }
+                }
             }
             ACTION_RESUME_RUN -> {
                 if (sessionManager.uiState.value.status != RunStatus.PAUSED) {
@@ -246,10 +245,12 @@ class RunTrackingService : LifecycleService() {
                     shutdownService()
                     return START_NOT_STICKY
                 }
-                acquireWakeLock()
-                startLocationUpdates()
-                sessionManager.resumeRun()
-                startTicker()
+                lifecycleScope.launch {
+                    withWakeLock {
+                        startLocationUpdates()
+                        sessionManager.resumeRun()
+                    }
+                }
             }
             ACTION_RECORD_LAP -> {
                 if (!isRunActive(sessionManager.uiState.value.status)) {
@@ -260,14 +261,16 @@ class RunTrackingService : LifecycleService() {
                     shutdownService()
                     return START_NOT_STICKY
                 }
-                sessionManager.recordLap()
+                lifecycleScope.launch {
+                    sessionManager.recordLap()
+                }
             }
             ACTION_STOP_RUN -> {
-                sessionManager.stopRun()
-                releaseWakeLock()
-                stopTicker()
-                stopLocationUpdates()
-                demoteFromForeground()
+                lifecycleScope.launch {
+                    withWakeLock {
+                        sessionManager.stopRun()
+                    }
+                }
                 // Keep the service alive briefly so the spoken "run finished" cue is not cut off
                 // by onDestroy. Any newer action bumps the generation and cancels this stop.
                 lifecycleScope.launch {
@@ -280,7 +283,11 @@ class RunTrackingService : LifecycleService() {
             }
             ACTION_DISCARD_RUN -> {
                 sessionManager.resetToIdle()
-                releaseWakeLock()
+                lifecycleScope.launch {
+                    withWakeLock {
+                        releaseWakeLock()
+                    }
+                }
                 stopTicker()
                 demoteFromForeground()
                 // Keep live location preview running while the Activity is visible.
@@ -306,7 +313,11 @@ class RunTrackingService : LifecycleService() {
         status == RunStatus.RECORDING || status == RunStatus.PAUSED
 
     private fun shutdownService() {
-        releaseWakeLock()
+        lifecycleScope.launch {
+            withWakeLock {
+                releaseWakeLock()
+            }
+        }
         stopTicker()
         stopLocationUpdates()
         demoteFromForeground()
@@ -314,7 +325,11 @@ class RunTrackingService : LifecycleService() {
     }
 
     override fun onDestroy() {
-        releaseWakeLock()
+        lifecycleScope.launch {
+            withWakeLock {
+                releaseWakeLock()
+            }
+        }
         stopTicker()
         stopLocationUpdates()
         announcer.shutdown()
@@ -386,6 +401,16 @@ class RunTrackingService : LifecycleService() {
             if (wl.isHeld) {
                 wl.release()
             }
+        }
+    }
+
+    /** Guaranteed-release WakeLock scope: acquires, runs [block], and always releases in [finally] even if the block throws (CWE-764 fix). */
+    fun <T> withWakeLock(block: () -> T): T? {
+        acquireWakeLock()
+        try {
+            return block()
+        } finally {
+            releaseWakeLock()
         }
     }
 

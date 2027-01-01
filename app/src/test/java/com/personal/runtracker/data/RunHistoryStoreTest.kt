@@ -6,8 +6,8 @@ import com.personal.runtracker.model.RunGoal
 import com.personal.runtracker.model.RunStatus
 import com.personal.runtracker.model.SavedRun
 import com.personal.runtracker.model.TrackPoint
-import org.json.JSONArray
-import org.json.JSONObject
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -67,9 +67,13 @@ class RunHistoryStoreTest {
         val store = RunHistoryStore(file)
         store.saveRun(sampleRun("valid-1"))
 
-        val raw = JSONArray(file.readText())
-        raw.put(JSONObject().put("unexpected", true))
-        file.writeText(raw.toString())
+        // Use Moshi to create invalid JSON that the new parser will handle gracefully
+        val moshi = Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
+        val adapter = moshi.adapter(List::class.java, SavedRun::class.java)
+        val validRuns = listOf(sampleRun("valid-1"))
+        val validJson = adapter.toJson(validRuns)
+        // Append invalid JSON object to create malformed array
+        file.writeText(validJson.substring(0, validJson.length - 1) + ",{\"unexpected\":true}]")
 
         val loaded = store.loadAll()
         assertEquals(1, loaded.size)

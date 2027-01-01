@@ -98,6 +98,11 @@ class GpsTrackFilter(
     private var smoothedAltitude: Double? = null
     private var elevationValley: Double? = null
 
+    /** Validate latitude and longitude ranges */
+    private fun isValidCoordinate(lat: Double, lon: Double): Boolean {
+        return lat in -90.0..90.0 && lon in -180.0..180.0
+    }
+
     fun reset() {
         initialized = false
         originLat = 0.0
@@ -126,6 +131,10 @@ class GpsTrackFilter(
     fun process(raw: TrackPoint): FilteredFixResult {
         if (!raw.latitude.isFinite() || !raw.longitude.isFinite()) {
             return FilteredFixResult(accepted = false, rejectionReason = "non_finite_coords")
+        }
+        // Validate coordinate bounds to reject out-of-range fixes (CWE-20)
+        if (!isValidCoordinate(raw.latitude, raw.longitude)) {
+            return FilteredFixResult(accepted = false, rejectionReason = "coordinate_out_of_range")
         }
         if (raw.accuracyMeters <= 0f || raw.accuracyMeters > maxAccuracyMeters) {
             return FilteredFixResult(accepted = false, rejectionReason = "low_accuracy")

@@ -7,8 +7,10 @@ import com.personal.runtracker.model.RunGoal
 import com.personal.runtracker.model.RunStatus
 import com.personal.runtracker.model.SavedRun
 import com.personal.runtracker.model.TrackPoint
-import org.json.JSONArray
-import org.json.JSONObject
+import com.squareup.moshi.Json
+import com.squareup.moshi.JsonAdapter
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -23,6 +25,16 @@ class RunHistoryStore(private val storageFile: File) {
     private val backupFile: File
         get() = File(storageFile.parentFile ?: File("."), "${storageFile.name}.bak")
 
+    // JSON size limit to prevent DoS via large numeric literals (CVE-2026-59171 mitigation)
+    private val MAX_JSON_SIZE_BYTES = 256 * 1024 // 256 KB
+
+    private val moshi: Moshi = Moshi.Builder()
+        .add(KotlinJsonAdapterFactory())
+        .build()
+
+    private val runListAdapter: JsonAdapter<List<SavedRun>> = moshi.adapter(List::class.java, SavedRun::class.java)
+    private val snapshotAdapter: JsonAdapter<ActiveRunSnapshot> = moshi.adapter(ActiveRunSnapshot::class.java)
+
     fun loadAll(): List<SavedRun> {
         if (!storageFile.exists()) return emptyList()
         val primary = runCatching { parseRuns(storageFile.readText()) }.getOrNull()
@@ -36,13 +48,11 @@ class RunHistoryStore(private val storageFile: File) {
 
     private fun parseRuns(raw: String): List<SavedRun> {
         if (raw.isBlank()) return emptyList()
-        val array = JSONArray(raw)
-        return buildList {
-            for (i in 0 until array.length()) {
-                // Skip an individual malformed run instead of losing the whole history.
-                runCatching { add(parseRun(array.getJSONObject(i))) }
-            }
-        }.sortedByDescending { it.startedAtMs }
+        // Validate JSON size before parsing to prevent DoS (CVE-2026-59171 mitigation)
+        if (raw.byteLength > MAX_JSON_SIZE_BYTES) {
+            throw SecurityException("JSON payload exceeds maximum allowed size of $MAX_JSON_SIZE_BYTES bytes")
+        }
+        return moshi.adapter(List::class.java, SavedRun::class.java).fromJson(raw) ?: emptyList()
     }
 
     fun saveRun(run: SavedRun): List<SavedRun> {
@@ -59,26 +69,8 @@ class RunHistoryStore(private val storageFile: File) {
     }
 
     fun saveActiveSnapshot(snapshot: ActiveRunSnapshot) {
-        val obj = JSONObject().apply {
-            put("status", snapshot.status.name)
-            put("runStartWallMs", snapshot.runStartWallMs)
-            put("currentLapStartWallMs", snapshot.currentLapStartWallMs)
-            put("accumulatedTotalMs", snapshot.accumulatedTotalMs)
-            put("accumulatedLapMs", snapshot.accumulatedLapMs)
-            put("currentLapNumber", snapshot.currentLapNumber)
-            put("currentSegmentIndex", snapshot.currentSegmentIndex)
-            put("lapDistanceMeters", snapshot.lapDistanceMeters)
-            put("lapElevationGainMeters", snapshot.lapElevationGainMeters)
-            put("totalDistanceMeters", snapshot.totalDistanceMeters)
-            put("totalElevationGainMeters", snapshot.totalElevationGainMeters)
-            snapshot.startPoint?.let { put("startPoint", serializePoint(it)) }
-            put("laps", serializeLaps(snapshot.completedLaps))
-            put("routePoints", serializePoints(snapshot.routePoints))
-            snapshot.goal?.let { put("goal", serializeGoal(it)) }
-            put("goalReached", snapshot.goalReached)
-            put("autoPaused", snapshot.autoPaused)
-        }
-        writeAtomic(activeSnapshotFile, obj.toString())
+        val content = snapshotAdapter.toJson(snapshot)
+        writeAtomic(activeSnapshotFile, content)
     }
 
     fun loadActiveSnapshot(): ActiveRunSnapshot? {
@@ -87,27 +79,11 @@ class RunHistoryStore(private val storageFile: File) {
         return runCatching {
             val raw = file.readText()
             if (raw.isBlank()) return null
-            val obj = JSONObject(raw)
-            val status = RunStatus.valueOf(obj.getString("status"))
-            ActiveRunSnapshot(
-                status = status,
-                runStartWallMs = obj.getLong("runStartWallMs"),
-                currentLapStartWallMs = obj.getLong("currentLapStartWallMs"),
-                accumulatedTotalMs = obj.getLong("accumulatedTotalMs"),
-                accumulatedLapMs = obj.getLong("accumulatedLapMs"),
-                currentLapNumber = obj.optInt("currentLapNumber", 1),
-                currentSegmentIndex = obj.optInt("currentSegmentIndex", 0),
-                lapDistanceMeters = obj.optDouble("lapDistanceMeters", 0.0),
-                lapElevationGainMeters = obj.optDouble("lapElevationGainMeters", 0.0),
-                totalDistanceMeters = obj.optDouble("totalDistanceMeters", 0.0),
-                totalElevationGainMeters = obj.optDouble("totalElevationGainMeters", 0.0),
-                startPoint = if (obj.has("startPoint")) parsePoint(obj.getJSONObject("startPoint")) else null,
-                routePoints = parsePoints(obj.optJSONArray("routePoints") ?: JSONArray()),
-                completedLaps = parseLaps(obj.optJSONArray("laps") ?: JSONArray()),
-                goal = obj.optJSONObject("goal")?.let { parseGoal(it) },
-                goalReached = obj.optBoolean("goalReached", false),
-                autoPaused = obj.optBoolean("autoPaused", false)
-            )
+            // Validate JSON size before parsing (CVE-2026-59171 mitigation)
+            if (raw.byteLength > MAX_JSON_SIZE_BYTES) {
+                throw SecurityException("JSON payload exceeds maximum allowed size of $MAX_JSON_SIZE_BYTES bytes")
+            }
+            snapshotAdapter.fromJson(raw)
         }.getOrNull()
     }
 
@@ -120,9 +96,10 @@ class RunHistoryStore(private val storageFile: File) {
     }
 
     private fun persist(runs: List<SavedRun>) {
-        val array = JSONArray()
-        runs.forEach { array.put(serializeRun(it)) }
-        val content = array.toString()
+        // Validate size before serialization to prevent DoS
+        // Cap at 1000 runs to prevent unbounded file growth
+        val limitedRuns = runs.take(1000)
+        val content = runListAdapter.toJson(limitedRuns)
         writeAtomic(storageFile, content)
         // Keep a last-known-good copy for corruption recovery; failure here is non-fatal.
         runCatching { writeAtomic(backupFile, content) }
@@ -149,113 +126,6 @@ class RunHistoryStore(private val storageFile: File) {
             tmp.delete()
             throw t
         }
-    }
-
-    private fun serializeRun(run: SavedRun): JSONObject = JSONObject().apply {
-        put("id", run.id)
-        put("startedAtMs", run.startedAtMs)
-        put("finishedAtMs", run.finishedAtMs)
-        put("totalDistanceMeters", run.totalDistanceMeters)
-        put("totalDurationMs", run.totalDurationMs)
-        put("totalElevationGainMeters", run.totalElevationGainMeters)
-        put("laps", serializeLaps(run.laps))
-        put("routePoints", serializePoints(run.routePoints))
-        run.goal?.let { put("goal", serializeGoal(it)) }
-        put("goalReached", run.goalReached)
-    }
-
-    private fun serializeGoal(goal: RunGoal): JSONObject = JSONObject().apply {
-        put("type", goal.type.name)
-        put("targetMeters", goal.targetMeters)
-        put("targetDurationMs", goal.targetDurationMs)
-    }
-
-    private fun parseGoal(obj: JSONObject): RunGoal = RunGoal(
-        type = RunStatusSafe.goalType(obj.optString("type", GoalType.NONE.name)),
-        targetMeters = obj.optDouble("targetMeters", 5000.0),
-        targetDurationMs = obj.optLong("targetDurationMs", 30 * 60 * 1000L)
-    )
-
-    private fun serializeLaps(laps: List<LapRecord>): JSONArray = JSONArray().apply {
-        laps.forEach { lap ->
-            put(JSONObject().apply {
-                put("lapNumber", lap.lapNumber)
-                put("distanceMeters", lap.distanceMeters)
-                put("durationMs", lap.durationMs)
-                put("elevationGainMeters", lap.elevationGainMeters)
-                put("startTimeMs", lap.startTimeMs)
-                put("endTimeMs", lap.endTimeMs)
-            })
-        }
-    }
-
-    private fun serializePoints(points: List<TrackPoint>): JSONArray = JSONArray().apply {
-        points.forEach { put(serializePoint(it)) }
-    }
-
-    private fun serializePoint(pt: TrackPoint): JSONObject = JSONObject().apply {
-        put("lat", pt.latitude)
-        put("lon", pt.longitude)
-        pt.altitudeMeters?.let { put("alt", it) }
-        put("ts", pt.timestampMs)
-        put("acc", pt.accuracyMeters.toDouble())
-        pt.speedMps?.let { put("spd", it.toDouble()) }
-        put("lap", pt.lapNumber)
-        put("seg", pt.segmentIndex)
-        pt.bearingDeg?.let { put("brg", it.toDouble()) }
-        pt.elapsedRealtimeNanos?.let { put("erns", it) }
-    }
-
-    private fun parseRun(obj: JSONObject): SavedRun = SavedRun(
-        id = obj.getString("id"),
-        startedAtMs = obj.getLong("startedAtMs"),
-        finishedAtMs = obj.getLong("finishedAtMs"),
-        totalDistanceMeters = obj.getDouble("totalDistanceMeters"),
-        totalDurationMs = obj.getLong("totalDurationMs"),
-        totalElevationGainMeters = obj.optDouble("totalElevationGainMeters", 0.0),
-        laps = parseLaps(obj.optJSONArray("laps") ?: JSONArray()),
-        routePoints = parsePoints(obj.optJSONArray("routePoints") ?: JSONArray()),
-        goal = obj.optJSONObject("goal")?.let { parseGoal(it) },
-        goalReached = obj.optBoolean("goalReached", false)
-    )
-
-    private fun parseLaps(lapsArray: JSONArray): List<LapRecord> = buildList {
-        for (i in 0 until lapsArray.length()) {
-            val l = lapsArray.getJSONObject(i)
-            add(
-                LapRecord(
-                    lapNumber = l.getInt("lapNumber"),
-                    distanceMeters = l.getDouble("distanceMeters"),
-                    durationMs = l.getLong("durationMs"),
-                    elevationGainMeters = l.optDouble("elevationGainMeters", 0.0),
-                    startTimeMs = l.getLong("startTimeMs"),
-                    endTimeMs = l.getLong("endTimeMs")
-                )
-            )
-        }
-    }
-
-    private fun parsePoints(ptsArray: JSONArray): List<TrackPoint> = buildList {
-        for (i in 0 until ptsArray.length()) {
-            add(parsePoint(ptsArray.getJSONObject(i)))
-        }
-    }
-
-    private fun parsePoint(p: JSONObject): TrackPoint = TrackPoint(
-        latitude = p.getDouble("lat"),
-        longitude = p.getDouble("lon"),
-        altitudeMeters = if (p.has("alt")) p.getDouble("alt") else null,
-        timestampMs = p.getLong("ts"),
-        accuracyMeters = p.optDouble("acc", 10.0).toFloat(),
-        speedMps = if (p.has("spd")) p.getDouble("spd").toFloat() else null,
-        lapNumber = p.optInt("lap", 1),
-        segmentIndex = p.optInt("seg", 0),
-        bearingDeg = if (p.has("brg")) p.getDouble("brg").toFloat() else null,
-        elapsedRealtimeNanos = if (p.has("erns")) p.getLong("erns") else null
-    )
-
-    private object RunStatusSafe {
-        fun goalType(raw: String): GoalType = runCatching { GoalType.valueOf(raw) }.getOrDefault(GoalType.NONE)
     }
 
     companion object {

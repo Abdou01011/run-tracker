@@ -65,6 +65,7 @@ class RunTrackingService : LifecycleService() {
     private var isListeningGnss = false
     private var isInForeground = false
     private var actionGeneration = 0
+    private var tickerJob: Job? = null
 
     private val fusedCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
@@ -405,7 +406,7 @@ class RunTrackingService : LifecycleService() {
     }
 
     /** Guaranteed-release WakeLock scope: acquires, runs [block], and always releases in [finally] even if the block throws (CWE-764 fix). */
-    fun <T> withWakeLock(block: () -> T): T? {
+    suspend fun <T> withWakeLock(block: suspend () -> T): T? {
         acquireWakeLock()
         try {
             return block()

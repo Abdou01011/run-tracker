@@ -10,6 +10,7 @@ import com.personal.runtracker.model.TrackPoint
 import com.squareup.moshi.Json
 import com.squareup.moshi.JsonAdapter
 import com.squareup.moshi.Moshi
+import com.squareup.moshi.Types
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import java.io.File
 import java.io.FileOutputStream
@@ -32,7 +33,9 @@ class RunHistoryStore(private val storageFile: File) {
         .add(KotlinJsonAdapterFactory())
         .build()
 
-    private val runListAdapter: JsonAdapter<List<SavedRun>> = moshi.adapter(List::class.java, SavedRun::class.java)
+    private val runListAdapter: JsonAdapter<List<SavedRun>> = moshi.adapter(
+        Types.newParameterizedType(List::class.java, SavedRun::class.java)
+    )
     private val snapshotAdapter: JsonAdapter<ActiveRunSnapshot> = moshi.adapter(ActiveRunSnapshot::class.java)
 
     fun loadAll(): List<SavedRun> {
@@ -49,10 +52,10 @@ class RunHistoryStore(private val storageFile: File) {
     private fun parseRuns(raw: String): List<SavedRun> {
         if (raw.isBlank()) return emptyList()
         // Validate JSON size before parsing to prevent DoS (CVE-2026-59171 mitigation)
-        if (raw.byteLength > MAX_JSON_SIZE_BYTES) {
+        if (raw.toByteArray(Charsets.UTF_8).size > MAX_JSON_SIZE_BYTES) {
             throw SecurityException("JSON payload exceeds maximum allowed size of $MAX_JSON_SIZE_BYTES bytes")
         }
-        return moshi.adapter(List::class.java, SavedRun::class.java).fromJson(raw) ?: emptyList()
+        return runListAdapter.fromJson(raw) ?: emptyList()
     }
 
     fun saveRun(run: SavedRun): List<SavedRun> {
@@ -80,7 +83,7 @@ class RunHistoryStore(private val storageFile: File) {
             val raw = file.readText()
             if (raw.isBlank()) return null
             // Validate JSON size before parsing (CVE-2026-59171 mitigation)
-            if (raw.byteLength > MAX_JSON_SIZE_BYTES) {
+            if (raw.toByteArray(Charsets.UTF_8).size > MAX_JSON_SIZE_BYTES) {
                 throw SecurityException("JSON payload exceeds maximum allowed size of $MAX_JSON_SIZE_BYTES bytes")
             }
             snapshotAdapter.fromJson(raw)

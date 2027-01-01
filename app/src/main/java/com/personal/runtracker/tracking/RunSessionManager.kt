@@ -347,7 +347,7 @@ class RunSessionManager(
     }
 
     suspend fun stopRun() {
-        val runToPersist: SavedRun?
+        var runToPersist: SavedRun? = null
         activeRunMutex.withLock {
             val state = _uiState.value
             if (state.status != RunStatus.RECORDING && state.status != RunStatus.PAUSED) return@withLock
@@ -419,13 +419,14 @@ class RunSessionManager(
         }
 
         val store = historyStore ?: return
+        val toPersist = runToPersist
         ioScope.launch {
             runCatching {
                 ioMutex.withLock {
                     // Persist first: if saving fails, keep the active snapshot so the run can
                     // still be recovered instead of being silently lost.
-                    if (runToPersist != null) {
-                        val saved = store.saveRun(runToPersist)
+                    if (toPersist != null) {
+                        val saved = store.saveRun(toPersist)
                         synchronized(lock) {
                             _uiState.value = _uiState.value.copy(savedRuns = saved)
                         }

@@ -6,7 +6,9 @@ import com.personal.runtracker.model.RunGoal
 import com.personal.runtracker.model.RunStatus
 import com.personal.runtracker.model.SavedRun
 import com.personal.runtracker.model.TrackPoint
+import com.squareup.moshi.JsonAdapter
 import com.squareup.moshi.Moshi
+import com.squareup.moshi.Types
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -69,7 +71,9 @@ class RunHistoryStoreTest {
 
         // Use Moshi to create invalid JSON that the new parser will handle gracefully
         val moshi = Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
-        val adapter = moshi.adapter(List::class.java, SavedRun::class.java)
+        val adapter: JsonAdapter<List<SavedRun>> = moshi.adapter(
+            Types.newParameterizedType(List::class.java, SavedRun::class.java)
+        )
         val validRuns = listOf(sampleRun("valid-1"))
         val validJson = adapter.toJson(validRuns)
         // Append invalid JSON object to create malformed array

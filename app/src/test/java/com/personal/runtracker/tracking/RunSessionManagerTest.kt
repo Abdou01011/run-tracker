@@ -1,5 +1,7 @@
 package com.personal.runtracker.tracking
 
+import kotlinx.coroutines.runBlocking
+
 import com.personal.runtracker.model.RunStatus
 import com.personal.runtracker.model.TrackPoint
 import org.junit.Assert.assertEquals
@@ -11,7 +13,7 @@ import org.junit.Test
 class RunSessionManagerTest {
 
     @Test
-    fun startRun_usesSeedFixTimestamps_doesNotRejectNextFixAsStale() {
+    fun startRun_usesSeedFixTimestamps_doesNotRejectNextFixAsStale() = runBlocking {
         // Wall clock is ahead of GNSS fix timestamp by 500ms
         var fakeWallMs = 2_000_500L
         var fakeMonoMs = 10_000L
@@ -58,7 +60,7 @@ class RunSessionManagerTest {
     }
 
     @Test
-    fun recordLap_resetsLapMetricsWhileKeepingTotals_andTagsLapNumber() {
+    fun recordLap_resetsLapMetricsWhileKeepingTotals_andTagsLapNumber() = runBlocking {
         var fakeWallMs = 1_000_000L
         var fakeMonoMs = 10_000L
         val manager = RunSessionManager(
@@ -117,7 +119,7 @@ class RunSessionManagerTest {
     }
 
     @Test
-    fun pauseAndResume_excludesPausedTime_andIncrementsSegmentIndex() {
+    fun pauseAndResume_excludesPausedTime_andIncrementsSegmentIndex() = runBlocking {
         var fakeWallMs = 1_000_000L
         var fakeMonoMs = 10_000L
         val manager = RunSessionManager(
@@ -152,7 +154,7 @@ class RunSessionManagerTest {
     }
 
     @Test
-    fun rollingPace_usesSpeedMpsEarly_thenRollingWindowRoundedTo5s() {
+    fun rollingPace_usesSpeedMpsEarly_thenRollingWindowRoundedTo5s() = runBlocking {
         var fakeWallMs = 1_000_000L
         var fakeMonoMs = 10_000L
         val manager = RunSessionManager(
@@ -182,7 +184,7 @@ class RunSessionManagerTest {
     }
 
     @Test
-    fun stopRun_setsFinishPointAndSavesRun() {
+    fun stopRun_setsFinishPointAndSavesRun() = runBlocking {
         var fakeWallMs = 1_000_000L
         var fakeMonoMs = 10_000L
         val manager = RunSessionManager(

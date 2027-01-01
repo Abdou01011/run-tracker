@@ -113,7 +113,7 @@ class RunSessionFeaturesTest {
     }
 
     @Test
-    fun autoPause_thenAutoResume_afterSustainedStillnessAndMotion() {
+    fun autoPause_thenAutoResume_afterSustainedStillnessAndMotion() = runBlocking {
         val clock = FakeClock()
         val settings = AppSettings(autoPauseEnabled = true, countdownEnabled = false)
         val m = manager(clock, settings)
@@ -151,7 +151,7 @@ class RunSessionFeaturesTest {
     }
 
     @Test
-    fun autoPauseAndResume_workWhenFixesHaveNoReportedSpeed() {
+    fun autoPauseAndResume_workWhenFixesHaveNoReportedSpeed() = runBlocking {
         val clock = FakeClock()
         val settings = AppSettings(autoPauseEnabled = true, countdownEnabled = false)
         val m = manager(clock, settings)
@@ -185,7 +185,7 @@ class RunSessionFeaturesTest {
     }
 
     @Test
-    fun restoreActiveRunIfPresent_restoresSynchronouslyAsPaused() {
+    fun restoreActiveRunIfPresent_restoresSynchronouslyAsPaused() = runBlocking {
         val clock = FakeClock()
         val store = RunHistoryStore(File(tempFolder.root, "run_history.json"))
         val settings = AppSettings(autoPauseEnabled = false, countdownEnabled = false)
@@ -230,7 +230,7 @@ class RunSessionFeaturesTest {
     }
 
     @Test
-    fun autoLap_completesLapAtConfiguredDistance() {
+    fun autoLap_completesLapAtConfiguredDistance() = runBlocking {
         val clock = FakeClock()
         val settings = AppSettings(lapsEnabled = true, autoLapMeters = 20.0)
         val m = manager(clock, settings)
@@ -254,7 +254,7 @@ class RunSessionFeaturesTest {
     }
 
     @Test
-    fun stopRun_persistsGoalAndReachedFlagIntoUiState() {
+    fun stopRun_persistsGoalAndReachedFlagIntoUiState() = runBlocking {
         val clock = FakeClock()
         val settings = AppSettings(
             goalType = GoalType.DISTANCE,

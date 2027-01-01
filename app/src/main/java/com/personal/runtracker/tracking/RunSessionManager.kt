@@ -238,17 +238,19 @@ class RunSessionManager(
     }
 
     suspend fun pauseRun(): ActiveRunSnapshot? {
-        return activeRunMutex.withLock {
-            val snapshot = pauseLocked(elapsedRealtimeMs(), auto = false) ?: return@withLock null
-            return snapshot
+        val snapshot = activeRunMutex.withLock {
+            pauseLocked(elapsedRealtimeMs(), auto = false)
         }
+        if (snapshot != null) persistActiveSnapshot(snapshot)
+        return snapshot
     }
 
     suspend fun resumeRun(): ActiveRunSnapshot? {
-        return activeRunMutex.withLock {
-            val snapshot = resumeLocked(elapsedRealtimeMs()) ?: return@withLock null
-            return snapshot
+        val snapshot = activeRunMutex.withLock {
+            resumeLocked(elapsedRealtimeMs())
         }
+        if (snapshot != null) persistActiveSnapshot(snapshot)
+        return snapshot
     }
 
     private fun pauseLocked(nowMono: Long, auto: Boolean): ActiveRunSnapshot? {
@@ -294,10 +296,11 @@ class RunSessionManager(
      * current lap time, pace, and distance to zero while preserving cumulative totals.
      */
     suspend fun recordLap(): ActiveRunSnapshot? {
-        return activeRunMutex.withLock {
-            val snapshot = recordLapLocked(nowMs(), elapsedRealtimeMs()) ?: return@withLock null
-            return snapshot
+        val snapshot = activeRunMutex.withLock {
+            recordLapLocked(nowMs(), elapsedRealtimeMs())
         }
+        if (snapshot != null) persistActiveSnapshot(snapshot)
+        return snapshot
     }
 
     private fun recordLapLocked(nowWall: Long, nowMono: Long): ActiveRunSnapshot? {
